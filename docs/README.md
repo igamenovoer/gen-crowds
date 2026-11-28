@@ -29,4 +29,4 @@ The current suites verify the C++20 core library build, the compiled `nanobind` 
 
 ## First-version scope
 
-Version `0.1` targets the features required to support `datagen-aigc-render` (DSGen) autonomous crowd simulation workflows over compiled walkable geometry, crossings, and activity places, while keeping core data structures and algorithms general for 3D scenes. [Project overview](../README.md)
+Version `0.1` targets the end-to-end capabilities needed to support `datagen-aigc-render` (DSGen): stateful autonomous crowd simulation over compiled 3D walkable surfaces, portals, and activity places; pluggable skeleton motion generation via a Kimodo client/adapter backend (plus a no-GPU preview backend); and post-generation 3D skeleton grounding and clearance verification. Core abstractions remain general for 3D scenes and independent of DSGen internals. [Project overview](../README.md)
