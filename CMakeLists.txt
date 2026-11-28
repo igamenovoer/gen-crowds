@@ -16,6 +16,13 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_library(gen_crowds_core STATIC
     cpp/src/version.cpp
+    cpp/src/nav/nav_mesh.cpp
+    cpp/src/nav/clearance.cpp
+    cpp/src/nav/pathfinder.cpp
+    cpp/src/sim/spatial_hash.cpp
+    cpp/src/sim/steering.cpp
+    cpp/src/sim/kinematics.cpp
+    cpp/src/sim/world_stepper.cpp
 )
 add_library(gen_crowds::core ALIAS gen_crowds_core)
 

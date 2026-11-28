@@ -91,7 +91,7 @@ Version `0.1` keeps every core abstraction general for 3D scenes while implement
 
 ## Local setup
 
-The setup guide covers the locked Pixi install, C++ extension build, and Python/C++ test commands. [Getting started](docs/README.md)
+The setup guide covers the locked Pixi install, C++ extension build, and Python/C++ test commands. [Getting started](docs/README.md) · [Stage 1 simulator API](docs/stage1-simulator.md)
 
 ## Repository layout
 

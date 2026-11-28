@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = []
+dependencies = ["numpy>=2.0"]
 
 [project.urls]
 Repository = "https://github.com/igamenovoer/gen-crowds"
@@ -21,6 +21,25 @@ wheel.packages = ["src/gen_crowds"]
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
 editable.rebuild = false
+
+[tool.scikit-build.sdist]
+exclude = [
+    "openspec",
+    "pixi.lock",
+    "AGENTS.md",
+    "scripts",
+    "models",
+    "datasets",
+    "env.example",
+]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "cpp/**/*.hpp" },
+    { file = "cpp/**/*.cpp" },
+]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -46,4 +65,4 @@ build-cpp = "cmake -S . -B build/cpp -G Ninja -DGEN_CROWDS_BUILD_PYTHON=OFF -DGE
 test-cpp = { cmd = "ctest --test-dir build/cpp --output-on-failure", depends-on = ["build-cpp"] }
 test-python = "python -I -m unittest discover -s tests -v"
 test = { depends-on = ["test-cpp", "test-python"] }
-rebuild = "pip install --no-build-isolation --no-deps --editable ."
+rebuild = "pixi reinstall --locked gen-crowds"

@@ -25,7 +25,7 @@ pixi run --locked test-cpp
 pixi run --locked test-python
 ```
 
-The current suites verify the C++20 core library build, the compiled `nanobind` Python binding (`gen_crowds._core`), package import, and installed distribution metadata. [Test layout](../tests/README.md)
+The current suites verify the C++20 core library build, the compiled `nanobind` Python binding (`gen_crowds._core`), Stage 1 navigable scene queries, stateful minds, deterministic stub simulation traces, package import, and installed distribution metadata. [Stage 1 simulator API](stage1-simulator.md) · [Test layout](../tests/README.md)
 
 ## First-version scope
 
