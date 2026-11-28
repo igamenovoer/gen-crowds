@@ -4,48 +4,72 @@ Gen Crowds is an open-source Python and C++ project for generating living, anima
 
 ## Central mission
 
-Most existing tools solve only one half of crowd creation: pedestrian simulators move point-mass disks without human locomotion kinematics or expressive motion synthesis, while generative motion models synthesize isolated single-character clips with no awareness of walls, doorways, or neighboring avatars. Gen Crowds owns the full end-to-end crowd generation pipeline bridging a navigable 3D scene to animated 3D crowd skeletons across two core pillars:
+Gen Crowds owns the full end-to-end crowd generation pipeline bridging a navigable 3D scene to verified, skeleton-animated 3D crowds across two core pillars:
 
-1. **Stateful autonomous avatars in navigable 3D scenes.** Avatars perceive nearby people, obstacles, bottlenecks, and activity places; act on assigned or randomized goals through stateful decision-making (yielding, queuing, pacing, inspecting, conversing); and move along continuously clearance-safe, non-holonomic human locomotion trajectories across multi-level 3D surfaces.
-2. **Neural skeleton motion generation and verification.** Pluggable motion-generation backends (starting with Kimodo) synthesize per-avatar skeletal motion directly from each avatar's simulated trajectory and semantic action timeline, followed by terrain/surface contact grounding and post-generation 3D skeleton verification against obstacles and neighboring bodies.
+1. **Stateful autonomous avatars in navigable 3D scenes.** Avatars perceive nearby people, obstacles, bottlenecks, and activity places; act on assigned or randomized goals through stateful decision-making (yielding, queuing, pacing, inspecting, conversing); and move along continuously clearance-safe, human-plausible trajectories across multi-level 3D surfaces.
+2. **Neural skeleton motion generation and verification.** Pluggable motion-generation backends (starting with Kimodo) synthesize per-avatar skeletal motion from each avatar's compiled trajectory and semantic action timeline, followed by 3D surface contact grounding and joint post-generation 3D skeleton verification across all avatars.
+
+## Why another crowd simulation library?
+
+Stateful autonomous crowd simulation by itself is not new. Existing ecosystems already solve pieces of the problem, yet leave the central integration gap untouched:
+
+- **Pedestrian dynamics simulators (`JuPedSim`, `Vadere`, `UMANS`)** model 2D point-mass disks for civil-engineering flow and evacuation metrics. They do not target non-holonomic human turning kinematics, multi-level 3D animation, expressive behavioral acts, or neural motion-model conditioning.
+- **Game-engine crowd stacks (`Recast/DetourCrowd`, Unreal Mass)** optimize for 16 ms real-time gameplay tightly coupled to monolithic game engines and mocap clip blend-trees. Real-time steering reacts tick-by-tick without hindsight, producing micro-hesitations and frame-to-frame velocity shifts that clash with multi-second generative motion priors.
+- **Generative human motion models (`Kimodo`, `MDM`, `DiP`)** synthesize natural single-character 3D skeletons from root paths and prompts, but have no awareness of scene walls, narrow doorways, or other independently generated avatars—so stochastic root drift can easily turn a safe planned path into a 3D collision.
+
+**Gen Crowds exists to solve the seam between crowd simulation and neural motion generation.** Because synthetic data, film previsualization, and offline 3D scene population do not require real-time 16 ms decisions, Gen Crowds separates generation into explicit offline stages: simulating reactive autonomous behavior first, then using full-episode hindsight to compile raw traces into decisive human **Motion Acts** inside the generator's feasible kinematic manifold, matching conditioning tightness to local obstacle/neighbor risk, grounding synthesized skeletons to 3D surfaces, and running joint 3D crowd audits with localized per-avatar retakes when stochastic drift causes a conflict.
 
 ## Architecture
 
-Gen Crowds keeps its CPU-only simulation core cleanly separated from heavy neural motion runtimes through three internal layers:
+Gen Crowds keeps its CPU-only simulation and compilation core cleanly separated from heavy neural motion runtimes through five explicit offline stages:
 
 ```text
   Navigable 3D Scene + Assigned / Randomized Goals
                          |
                          v
 +-------------------------------------------------------------+
-| 1. Crowd Mind & Simulation Core (C++20 + Python, CPU-only)  |
+| Stage 1: Stateful Autonomous Crowd Simulation (C++20+Python)|
 |    - Navigable 3D world (surfaces, holes, portals/ramps,    |
 |      slopes, named activity places & affordances)           |
 |    - Stateful autonomous minds (personas, perception,       |
 |      assigned & randomized goals, yielding, queuing, dwell) |
 |    - Continuous navigation + anticipatory local avoidance   |
-|      + non-holonomic human locomotion kinematics            |
-|    -> CrowdEpisode (3D trajectories, headings, support      |
-|       surfaces, hysteresis-stabilized action timelines)     |
+|    -> Raw multi-agent world history & interaction events    |
 +-------------------------------------------------------------+
                          |
                          v
 +-------------------------------------------------------------+
-| 2. Skeleton Motion Generation Layer (Pluggable Backends)    |
+| Stage 2: Motion-Act Compiler (Offline Editorial Bridge)     |
+|    - Full-episode hindsight collapses reactive micro-jitter |
+|      into decisive multi-second human Motion Acts           |
+|    - Projects onto generator's feasible kinematic manifold  |
+|      while re-verifying continuous obstacle/pair clearance  |
+|    - Risk-adaptive conditioning tightness (looser in open   |
+|      space, tighter at doors/corners) & natural seam splits |
+|    -> CrowdEpisode (3D trajectories + semantic Motion Acts) |
++-------------------------------------------------------------+
+                         |
+                         v
++-------------------------------------------------------------+
+| Stage 3: Pluggable Skeleton Motion Synthesis                |
 |    - Model-agnostic MotionGenerator contract:               |
 |      (CrowdEpisode + skeleton spec + seed) -> SkeletonTrack |
-|    - Action/kinematics conditioning compiler, windowing,    |
-|      and deterministic seed/cache provenance                |
 |    - v0.1: Kimodo client/adapter backend + no-GPU preview   |
 +-------------------------------------------------------------+
                          |
                          v
 +-------------------------------------------------------------+
-| 3. Grounding & 3D Crowd Verification Layer                  |
-|    - Surface/ramp contact grounding                         |
-|    - Post-generation 3D skeleton audit (scene clearance,    |
-|      pairwise body separation, root tracking fidelity)      |
-|    - Targeted re-seed/retry on stochastic generation drift  |
+| Stage 4: 3D Scene Grounding & Contact Adaptation            |
+|    - Lifts planar/horizontal generated skeletons onto       |
+|      actual 3D support faces (plazas, ramps, slopes)        |
++-------------------------------------------------------------+
+                         |
+                         v
++-------------------------------------------------------------+
+| Stage 5: Joint 3D Crowd Audit & Selective Retake Loop       |
+|    - Audits actual generated 3D skeletons jointly across    |
+|      all N avatars (walls, pairwise bodies, root tracking)  |
+|    - Re-seeds or tightens ONLY the failing avatar/window    |
 |    -> Verified AnimatedCrowd (neutral skeleton tracks)      |
 +-------------------------------------------------------------+
 ```
@@ -54,7 +78,7 @@ Gen Crowds keeps its CPU-only simulation core cleanly separated from heavy neura
 
 - **Not a renderer or 3D scene editor:** Mesh rendering, lighting, avatar appearance/cloth, and Blender/Unreal UI tooling stay outside Gen Crowds; host applications integrate via thin scene-in / animated-crowd-out adapters.
 - **Not a motion-model training framework:** Gen Crowds consumes motion generation models through pluggable backends rather than training diffusion or RL weights.
-- **Not a civil-engineering evacuation compliance tool:** The simulator optimizes for believable, deadlock-free, animation-trackable crowds rather than egress throughput regulations.
+- **Not a civil-engineering evacuation compliance tool or real-time 60 FPS game-engine runtime:** The architecture prioritizes believable, deadlock-free, animation-trackable crowds through staged offline compilation and verification rather than evacuation throughput laws or zero-lookahead 16 ms steering.
 
 ## First-version scope (v0.1 — DSGen support)
 
@@ -62,8 +86,8 @@ Version `0.1` keeps every core abstraction general for 3D scenes while implement
 
 - **Scene input:** Consume pre-triangulated walkable 3D surfaces, interior holes, multi-level crossing portals (such as authorized ramps versus blocked stairs), and named activity places (deferring raw triangle-soup navmesh baking to later versions).
 - **Goals and stateful minds:** Support both explicitly assigned goals and randomized autonomous multi-goal roaming with varied speeds, bottleneck yielding, queuing, and dwell/observation activities under a deterministic `step(dt)` clock.
-- **Motion generation backend:** Define the pluggable `MotionGenerator` interface and ship a Kimodo client/adapter backend (connecting to a configured remote Kimodo service or injected callable without adding PyTorch/CUDA to the default Pixi environment), alongside a deterministic no-GPU kinematic preview backend for fast CI.
-- **3D skeleton verification:** Guarantee continuous clearance during simulation and audit generated 3D skeletons (starting with SOMA) for scene containment, pairwise body separation, root tracking, and terrain contact grounding.
+- **Motion-Act compilation & motion backend:** Compile simulated traces into generator-friendly Motion Acts with risk-adaptive conditioning, define the pluggable `MotionGenerator` interface, and ship a Kimodo client/adapter backend (connecting to a configured remote Kimodo service or injected callable without adding PyTorch/CUDA to the default Pixi environment) alongside a deterministic no-GPU kinematic preview backend for fast CI.
+- **3D skeleton grounding & verification:** Ground generated 3D skeletons (starting with SOMA) onto scene surfaces and audit actual generated 3D body clearance against obstacles and all avatar pairs with localized re-seed recovery.
 
 ## Local setup
 
@@ -73,7 +97,7 @@ The setup guide covers the locked Pixi install, C++ extension build, and Python/
 
 | Path | Purpose |
 | --- | --- |
-| `src/gen_crowds/` | Python API, stateful mind layer, pluggable motion-generation backends, verification, and compiled `_core` extension package. |
+| `src/gen_crowds/` | Python API, stateful mind layer, Motion-Act compiler, pluggable motion-generation backends, verification, and compiled `_core` extension package. |
 | `cpp/` | C++20 simulation and geometry core (`include/`, `src/`) and `nanobind` Python bindings (`bindings/`). |
 | `CMakeLists.txt` | CMake build configuration shared by `scikit-build-core` and standalone C++ builds. |
 | `tests/` | C++ (`cpp/`) and Python (`unit/`, `integration/`, `acceptance/`, `instructional/`, `manual/`) verification suites. [Test suites](tests/README.md) |
