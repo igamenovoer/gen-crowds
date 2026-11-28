@@ -1,0 +1,49 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "gen-crowds"
+version = "0.1.0"
+description = "Autonomous stateful crowd simulation for general 3D scenes."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/igamenovoer/gen-crowds"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["src/gen_crowds"]
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+editable.rebuild = false
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64"]
+
+[tool.pixi.dependencies]
+python = "3.13.*"
+pip = "*"
+cxx-compiler = "*"
+cmake = ">=3.25"
+ninja = ">=1.11"
+scikit-build-core = ">=0.10"
+nanobind = ">=2.4"
+
+[tool.pixi.pypi-options]
+no-build-isolation = ["gen-crowds"]
+
+[tool.pixi.pypi-dependencies]
+gen-crowds = { path = ".", editable = true }
+
+[tool.pixi.tasks]
+build-cpp = "cmake -S . -B build/cpp -G Ninja -DGEN_CROWDS_BUILD_PYTHON=OFF -DGEN_CROWDS_BUILD_CPP_TESTS=ON && cmake --build build/cpp"
+test-cpp = { cmd = "ctest --test-dir build/cpp --output-on-failure", depends-on = ["build-cpp"] }
+test-python = "python -I -m unittest discover -s tests -v"
+test = { depends-on = ["test-cpp", "test-python"] }
+rebuild = "pip install --no-build-isolation --no-deps --editable ."

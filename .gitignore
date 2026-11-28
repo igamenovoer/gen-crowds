@@ -1,0 +1,13 @@
+/.pixi/
+/.venv/
+/.env
+/build/
+/dist/
+/.cache/
+compile_commands.json
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.so
+*.pyd
+*.dylib

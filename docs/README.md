@@ -1,0 +1,32 @@
+# Getting started with Gen Crowds
+
+## Install
+
+With Pixi installed, run this command from the Gen Crowds repository root.
+
+```bash
+pixi install --locked
+```
+
+Pixi provisions Python 3.13, a C++20 compiler, CMake, Ninja, `scikit-build-core`, and `nanobind` from `pixi.lock`, compiles the `gen_crowds._core` extension, and installs `gen_crowds` in editable mode. Python edits under `src/gen_crowds/` take effect immediately; after editing C++ sources under `cpp/`, run `pixi run --locked rebuild`. [Project manifest](../pyproject.toml)
+
+## Verify
+
+Run both the standalone C++ CTest suite and the Python verification suites in the locked environment.
+
+```bash
+pixi run --locked test
+```
+
+You can also run each language suite independently:
+
+```bash
+pixi run --locked test-cpp
+pixi run --locked test-python
+```
+
+The current suites verify the C++20 core library build, the compiled `nanobind` Python binding (`gen_crowds._core`), package import, and installed distribution metadata. [Test layout](../tests/README.md)
+
+## First-version scope
+
+Version `0.1` targets the features required to support `datagen-aigc-render` (DSGen) autonomous crowd simulation workflows over compiled walkable geometry, crossings, and activity places, while keeping core data structures and algorithms general for 3D scenes. [Project overview](../README.md)
