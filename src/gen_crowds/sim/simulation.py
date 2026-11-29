@@ -11,7 +11,7 @@ from types import MappingProxyType
 import numpy as np
 
 from gen_crowds import _core
-from gen_crowds.scene import Scene
+from gen_crowds.scene import NavScene
 
 from .mind import GoalQueueMind, Mind, MindState
 from .observation import NeighborObs, Observation, PlaceObs, PortalObs
@@ -80,15 +80,15 @@ class Simulation:
 
     def __init__(
         self,
-        scene: Scene,
+        scene: NavScene,
         avatars: Sequence[AvatarSpec],
         *,
         seed: int = 0,
         config: SimConfig | None = None,
         portal_arbiter: PortalArbiter | None = None,
     ) -> None:
-        if not isinstance(scene, Scene):
-            raise TypeError("scene must be a compiled Scene instance")
+        if not isinstance(scene, NavScene):
+            raise TypeError("scene must be a compiled NavScene instance")
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError("seed must be an integer")
 
@@ -165,7 +165,7 @@ class Simulation:
         self._record_current_tick()
 
     @property
-    def scene(self) -> Scene:
+    def scene(self) -> NavScene:
         return self._scene
 
     @property

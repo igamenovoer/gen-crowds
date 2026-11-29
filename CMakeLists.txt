@@ -19,6 +19,7 @@ add_library(gen_crowds_core STATIC
     cpp/src/nav/nav_mesh.cpp
     cpp/src/nav/clearance.cpp
     cpp/src/nav/pathfinder.cpp
+    cpp/src/nav/prep.cpp
     cpp/src/sim/spatial_hash.cpp
     cpp/src/sim/steering.cpp
     cpp/src/sim/kinematics.cpp
@@ -29,6 +30,8 @@ add_library(gen_crowds::core ALIAS gen_crowds_core)
 target_include_directories(gen_crowds_core
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/cpp/third_party"
 )
 
 target_compile_definitions(gen_crowds_core

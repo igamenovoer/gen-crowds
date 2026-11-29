@@ -14,7 +14,7 @@ struct SurfaceQueryResult {
     bool on_surface{false};
     std::size_t surface_index{0};
     std::string surface_id;
-    std::int32_t triangle_index{-1};
+    std::int32_t polygon_index{-1};
     double elevation_z{0.0};
     double horizontal_distance_m{0.0};
 };

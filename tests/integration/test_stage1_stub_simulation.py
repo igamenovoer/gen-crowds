@@ -32,9 +32,9 @@ class PatrolCustomMind:
 
 
 class Stage1StubSimulationTests(unittest.TestCase):
-    def _build_scene(self) -> gc.Scene:
+    def _build_scene(self) -> gc.NavScene:
         return (
-            gc.SceneBuilder()
+            gc.NavSceneBuilder()
             .add_box_surface("plaza", 0.0, 0.0, 16.0, 12.0, z=0.0)
             .add_box_surface("stage", 18.0, 3.0, 24.0, 9.0, z=0.85)
             .add_portal(

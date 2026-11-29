@@ -26,9 +26,9 @@ class CountingCustomMind:
 
 
 class MindsAndConfigTests(unittest.TestCase):
-    def _flat_scene(self) -> gc.Scene:
+    def _flat_scene(self) -> gc.NavScene:
         return (
-            gc.SceneBuilder()
+            gc.NavSceneBuilder()
             .add_box_surface("floor", 0.0, 0.0, 20.0, 20.0, z=0.0)
             .add_box_surface("balcony", 0.0, 0.0, 20.0, 20.0, z=3.0)
             .add_place("p1", (4.0, 10.0, 0.0), radius_m=0.5)

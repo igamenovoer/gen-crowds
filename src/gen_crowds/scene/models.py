@@ -1,30 +1,51 @@
-"""General 3D navigable scene data structures and query views."""
+"""Canonical 3D navigable scene data structures and query views."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 from gen_crowds import _core
 
+PortalGeometryMode = Literal["off_mesh_link", "on_mesh_seam"]
+
 
 @dataclass(frozen=True, slots=True)
-class SurfaceMesh:
-    """Immutable 3D walkable surface mesh in right-handed Z-up metres."""
+class ConvexPolygon:
+    """Single canonical CCW convex walkable polygon inside a ConvexNavSurface."""
+
+    vertex_indices: tuple[int, ...]
+    area_tag: str = "walkable"
+    traversal_cost: float = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class ConvexNavSurface:
+    """Immutable strictly 2.5D manifold walkable surface partitioned into convex polygons."""
 
     surface_id: str
     vertices_xyz: NDArray[np.float64]
-    triangles: NDArray[np.int32]
+    polygons: tuple[ConvexPolygon, ...]
     tags: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    @property
+    def vertex_count(self) -> int:
+        return int(self.vertices_xyz.shape[0])
+
+    @property
+    def polygon_count(self) -> int:
+        return len(self.polygons)
 
 
 @dataclass(frozen=True, slots=True)
 class Portal:
-    """Crossing connecting two registered walkable surfaces."""
+    """Explicit cross-surface traversal connector linking two distinct ConvexNavSurface instances."""
 
     portal_id: str
     kind: str
@@ -36,11 +57,29 @@ class Portal:
     bidirectional: bool = True
     allowed: bool = True
     allowed_roles: tuple[str, ...] = ()
+    geometry_mode: PortalGeometryMode = "off_mesh_link"
+    lane_capacity: int = 1
+    staging_points_xyz: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Bottleneck:
+    """Explicit same-surface walkable constriction with wall-to-wall cross-section and staging points."""
+
+    bottleneck_id: str
+    surface_id: str
+    cross_section_xyz: tuple[tuple[float, float, float], tuple[float, float, float]]
+    width_m: float
+    kind: str = "doorway"
+    lane_capacity: int = 1
+    staging_points_xyz: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+    allowed: bool = True
+    allowed_roles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class Place:
-    """Named semantic activity place or goal region inside a navigable scene."""
+    """Named semantic activity place or goal region inside a NavScene."""
 
     place_id: str
     position_xyz: tuple[float, float, float]
@@ -48,16 +87,20 @@ class Place:
     surface_id: str = ""
     capacity: int = 1
     gaze_target_xyz: tuple[float, float, float] | None = None
+    queue_anchor_xyz: tuple[float, float, float] | None = None
+    queue_direction_xy: tuple[float, float] | None = None
+    dwell_range_s: tuple[float, float] | None = None
+    action_tags: tuple[str, ...] = ()
     tags: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)
 class SurfaceQuery:
-    """Result of locating a 3D point relative to walkable surfaces."""
+    """Result of locating a 3D point relative to walkable ConvexNavSurface instances."""
 
     on_surface: bool
     surface_id: str
-    triangle_index: int
+    polygon_index: int
     elevation_z: float
     horizontal_distance_m: float
 
@@ -83,29 +126,40 @@ class PathQuery:
     portal_ids: tuple[str, ...]
 
 
-class Scene:
-    """Immutable compiled 3D navigable world backed by the C++20 NavWorld core."""
+class NavScene:
+    """Immutable compiled canonical 3D navigable world backed by the C++20 NavWorld core."""
 
     def __init__(
         self,
         *,
-        surfaces: Mapping[str, SurfaceMesh],
+        surfaces: Mapping[str, ConvexNavSurface],
         portals: Mapping[str, Portal],
+        bottlenecks: Mapping[str, Bottleneck],
         places: Mapping[str, Place],
         nav_world: _core.NavWorld,
     ) -> None:
-        self._surfaces: Mapping[str, SurfaceMesh] = MappingProxyType(dict(surfaces))
-        self._portals: Mapping[str, Portal] = MappingProxyType(dict(portals))
-        self._places: Mapping[str, Place] = MappingProxyType(dict(places))
+        self._surfaces: Mapping[str, ConvexNavSurface] = MappingProxyType(
+            dict(sorted(surfaces.items()))
+        )
+        self._portals: Mapping[str, Portal] = MappingProxyType(dict(sorted(portals.items())))
+        self._bottlenecks: Mapping[str, Bottleneck] = MappingProxyType(
+            dict(sorted(bottlenecks.items()))
+        )
+        self._places: Mapping[str, Place] = MappingProxyType(dict(sorted(places.items())))
         self._nav_world = nav_world
+        self._fingerprint: str | None = None
 
     @property
-    def surfaces(self) -> Mapping[str, SurfaceMesh]:
+    def surfaces(self) -> Mapping[str, ConvexNavSurface]:
         return self._surfaces
 
     @property
     def portals(self) -> Mapping[str, Portal]:
         return self._portals
+
+    @property
+    def bottlenecks(self) -> Mapping[str, Bottleneck]:
+        return self._bottlenecks
 
     @property
     def places(self) -> Mapping[str, Place]:
@@ -120,6 +174,10 @@ class Scene:
         return tuple(self._portals.keys())
 
     @property
+    def bottleneck_ids(self) -> tuple[str, ...]:
+        return tuple(self._bottlenecks.keys())
+
+    @property
     def place_ids(self) -> tuple[str, ...]:
         return tuple(self._places.keys())
 
@@ -127,7 +185,15 @@ class Scene:
     def nav_world(self) -> _core.NavWorld:
         return self._nav_world
 
-    def get_surface(self, surface_id: str) -> SurfaceMesh:
+    @property
+    def fingerprint(self) -> str:
+        if self._fingerprint is None:
+            from .io import compute_navscene_fingerprint
+
+            self._fingerprint = compute_navscene_fingerprint(self)
+        return self._fingerprint
+
+    def get_surface(self, surface_id: str) -> ConvexNavSurface:
         if surface_id not in self._surfaces:
             raise KeyError(f"Unknown surface id: {surface_id!r}")
         return self._surfaces[surface_id]
@@ -137,10 +203,46 @@ class Scene:
             raise KeyError(f"Unknown portal id: {portal_id!r}")
         return self._portals[portal_id]
 
+    def get_bottleneck(self, bottleneck_id: str) -> Bottleneck:
+        if bottleneck_id not in self._bottlenecks:
+            raise KeyError(f"Unknown bottleneck id: {bottleneck_id!r}")
+        return self._bottlenecks[bottleneck_id]
+
     def get_place(self, place_id: str) -> Place:
         if place_id not in self._places:
             raise KeyError(f"Unknown place id: {place_id!r}")
         return self._places[place_id]
+
+    def surface_polygon_count(self, surface_id: str) -> int:
+        return int(self._nav_world.surface_polygon_count(surface_id))
+
+    def surface_boundary_edge_count(self, surface_id: str) -> int:
+        return int(self._nav_world.surface_boundary_edge_count(surface_id))
+
+    def surface_vertex_clearances(self, surface_id: str) -> tuple[float, ...]:
+        return tuple(float(v) for v in self._nav_world.surface_vertex_clearances(surface_id))
+
+    def surface_polygon_neighbors(self, surface_id: str, polygon_index: int) -> tuple[int, ...]:
+        return tuple(
+            int(v) for v in self._nav_world.surface_polygon_neighbors(surface_id, polygon_index)
+        )
+
+    def surface_polygon_edge_clearances(
+        self, surface_id: str, polygon_index: int
+    ) -> tuple[float, ...]:
+        return tuple(
+            float(v)
+            for v in self._nav_world.surface_polygon_edge_clearances(surface_id, polygon_index)
+        )
+
+    def surface_polygon_slope_deg(self, surface_id: str, polygon_index: int) -> float:
+        return float(self._nav_world.surface_polygon_slope_deg(surface_id, polygon_index))
+
+    def surface_polygon_plane_normal(
+        self, surface_id: str, polygon_index: int
+    ) -> tuple[float, float, float]:
+        n = self._nav_world.surface_polygon_plane_normal(surface_id, polygon_index)
+        return (float(n[0]), float(n[1]), float(n[2]))
 
     def can_traverse_portal(
         self,
@@ -166,7 +268,7 @@ class Scene:
         return SurfaceQuery(
             on_surface=res.on_surface,
             surface_id=res.surface_id,
-            triangle_index=int(res.triangle_index),
+            polygon_index=int(res.polygon_index),
             elevation_z=float(res.elevation_z),
             horizontal_distance_m=float(res.horizontal_distance_m),
         )
@@ -219,6 +321,19 @@ class Scene:
             waypoints_xyz=tuple((float(p[0]), float(p[1]), float(p[2])) for p in res.waypoints),
             portal_ids=tuple(res.portal_ids),
         )
+
+    def save(self, path: str | Path) -> Path:
+        """Save this canonical NavScene to a versioned JSON artifact."""
+        from .io import save_navscene
+
+        return save_navscene(self, path)
+
+    @classmethod
+    def load(cls, path: str | Path, *, verify_fingerprint: bool = True) -> NavScene:
+        """Load and deterministically recompile a canonical NavScene JSON artifact."""
+        from .io import load_navscene
+
+        return load_navscene(path, verify_fingerprint=verify_fingerprint)
 
 
 def _as_vec3(value: Sequence[float], label: str) -> tuple[float, float, float]:

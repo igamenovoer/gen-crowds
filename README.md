@@ -84,14 +84,14 @@ Gen Crowds keeps its CPU-only simulation and compilation core cleanly separated 
 
 Version `0.1` keeps every core abstraction general for 3D scenes while implementing the minimal vertical slice required by `datagen-aigc-render` (DSGen):
 
-- **Scene input:** Consume pre-triangulated walkable 3D surfaces, interior holes, multi-level crossing portals (such as authorized ramps versus blocked stairs), and named activity places (deferring raw triangle-soup navmesh baking to later versions).
+- **Canonical scene standard & offline prep:** Prepare external walkable triangle meshes or 2D polygons with interior holes offline through `gen_crowds.prep` into strictly 2.5D convex-polygon `NavScene` artifacts with cross-surface `Portal`s, same-surface `Bottleneck`s, walkable `Place` affordances, and portable schema-v1 JSON persistence (deferring raw non-walkable 3D architectural mesh voxelization to later versions).
 - **Goals and stateful minds:** Support both explicitly assigned goals and randomized autonomous multi-goal roaming with varied speeds, bottleneck yielding, queuing, and dwell/observation activities under a deterministic `step(dt)` clock.
 - **Motion-Act compilation & motion backend:** Compile simulated traces into generator-friendly Motion Acts with risk-adaptive conditioning, define the pluggable `MotionGenerator` interface, and ship a Kimodo client/adapter backend (connecting to a configured remote Kimodo service or injected callable without adding PyTorch/CUDA to the default Pixi environment) alongside a deterministic no-GPU kinematic preview backend for fast CI.
 - **3D skeleton grounding & verification:** Ground generated 3D skeletons (starting with SOMA) onto scene surfaces and audit actual generated 3D body clearance against obstacles and all avatar pairs with localized re-seed recovery.
 
 ## Local setup
 
-The setup guide covers the locked Pixi install, C++ extension build, and Python/C++ test commands. [Getting started](docs/README.md) · [Stage 1 simulator API](docs/stage1-simulator.md)
+The setup guide covers the locked Pixi install, C++ extension build, and Python/C++ test commands. [Getting started](docs/README.md) · [Canonical NavScene & Prep](docs/canonical-navscene.md) · [Stage 1 simulator API](docs/stage1-simulator.md)
 
 ## Repository layout
 

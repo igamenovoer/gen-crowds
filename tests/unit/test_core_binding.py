@@ -52,3 +52,56 @@ class CoreBindingTests(unittest.TestCase):
 
         with self.assertRaises(NotImplementedError):
             _core.WorldStepper(world, [state], [params], _core.SteeringKind.POWERLAW)
+
+    def test_convex_surface_bottleneck_and_prep_bindings(self) -> None:
+        ext = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
+        holes = [[(4.0, 3.0), (8.0, 3.0), (8.0, 7.0), (4.0, 7.0)]]
+        batch = _core.bake_from_polygons("island", ext, holes, 0.0)
+        self.assertEqual(batch.report.output_surfaces, 1)
+        self.assertLessEqual(batch.report.output_polygons, 6)
+
+        surf = batch.surfaces[0]
+        world = _core.NavWorld()
+        world.add_convex_surface(
+            surf.surface_id,
+            np.asarray(surf.vertices, dtype=np.float64),
+            surf.polygon_indices,
+            surf.area_tags,
+            surf.traversal_costs,
+        )
+        self.assertEqual(world.surface_polygon_count("island"), len(surf.polygon_indices))
+        self.assertEqual(world.surface_boundary_edge_count("island"), 8)
+        loc = world.locate_surface((2.0, 5.0, 0.0), "island")
+        self.assertTrue(loc.on_surface)
+        self.assertGreaterEqual(loc.polygon_index, 0)
+        self.assertAlmostEqual(world.query_clearance((6.0, 5.0, 0.0), "island").signed_clearance_m, -2.0, places=6)
+
+        two_room = [
+            (0.0, 0.0), (5.0, 0.0), (5.0, 2.4), (6.0, 2.4), (6.0, 0.0), (11.0, 0.0),
+            (11.0, 6.0), (6.0, 6.0), (6.0, 3.6), (5.0, 3.6), (5.0, 6.0), (0.0, 6.0),
+        ]
+        door_batch = _core.bake_from_polygons("rooms", two_room, [], 0.0)
+        ds = door_batch.surfaces[0]
+        world.add_convex_surface(
+            ds.surface_id,
+            np.asarray(ds.vertices, dtype=np.float64),
+            ds.polygon_indices,
+            ds.area_tags,
+            ds.traversal_costs,
+        )
+        bns = _core.detect_bottlenecks(world, "rooms", 1.60, 0.35)
+        self.assertEqual(len(bns), 1)
+        self.assertAlmostEqual(bns[0].width_m, 1.20, places=4)
+        self.assertEqual(bns[0].lane_capacity, 1)
+        world.add_bottleneck(
+            bns[0].id,
+            bns[0].surface_id,
+            bns[0].kind,
+            bns[0].cross_section,
+            bns[0].width_m,
+            bns[0].lane_capacity,
+            bns[0].staging_points,
+            bns[0].allowed,
+            bns[0].allowed_roles,
+        )
+        self.assertEqual(world.bottleneck_count, 1)

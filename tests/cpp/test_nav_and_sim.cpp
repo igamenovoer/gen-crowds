@@ -8,6 +8,7 @@
 #include "gen_crowds/nav/clearance.hpp"
 #include "gen_crowds/nav/nav_mesh.hpp"
 #include "gen_crowds/nav/pathfinder.hpp"
+#include "gen_crowds/nav/prep.hpp"
 #include "gen_crowds/sim/types.hpp"
 #include "gen_crowds/sim/world_stepper.hpp"
 
@@ -130,6 +131,215 @@ void test_nav_mesh_and_clearance() {
     check(threw, "degenerate triangle rejected");
 }
 
+void test_convex_nav_surface_bvh_clearances_and_constraints() {
+    using gen_crowds::nav::BottleneckData;
+    using gen_crowds::nav::PolygonInput;
+    using gen_crowds::nav::PortalGeometryMode;
+
+    // Build a 1.20 m corridor from two adjacent quads sharing internal edge (4,0)-(4,1.2)
+    // plus an open room [8, 12] x [-2, 3.2] attached on the right to verify internal edge/vertex clearances.
+    NavMesh mesh;
+    const std::vector<Vec3> verts = {
+        {0.0, 0.0, 0.0},   // 0
+        {4.0, 0.0, 0.0},   // 1
+        {4.0, 1.2, 0.0},   // 2
+        {0.0, 1.2, 0.0},   // 3
+        {8.0, 0.0, 0.0},   // 4
+        {8.0, 1.2, 0.0},   // 5
+    };
+    const std::vector<PolygonInput> polys = {
+        {{0, 1, 2, 3}, "corridor", 1.2},
+        {{1, 4, 5, 2}, "corridor", 1.2},
+    };
+    mesh.add_convex_surface("hall", verts, polys);
+
+    const auto& surf = mesh.surface(0);
+    check(surf.polygons.size() == 2, "corridor stores 2 convex quads");
+    check(surf.boundary_edges.size() == 6, "2 adjacent quads have 6 boundary edges");
+    check(surf.polygons[0].area_tag == "corridor", "polygon area_tag preserved");
+    check(near(surf.polygons[0].traversal_cost, 1.2), "polygon traversal_cost preserved");
+    check(near(surf.polygons[0].slope_deg, 0.0, 1e-6), "flat polygon slope is 0 deg");
+
+    // Shared edge (1 -> 2) in poly 0 has neighbor 1 and midpoint (4.0, 0.6) with clearance 0.60 m.
+    bool found_shared = false;
+    for (std::size_t e = 0; e < surf.polygons[0].neighbors.size(); ++e) {
+        if (surf.polygons[0].neighbors[e] == 1) {
+            found_shared = true;
+            check(near(surf.polygons[0].edge_clearances_m[e], 0.6, 1e-6), "shared corridor edge midpoint clearance is 0.60 m");
+        } else {
+            check(near(surf.polygons[0].edge_clearances_m[e], 0.0, 1e-9), "boundary edge clearance is 0");
+        }
+    }
+    check(found_shared, "shared neighbor edge discovered");
+
+    // Interior vertex clearance check on a 2x2 grid of quads (center vertex at (5,5) in [0,10]x[0,10]).
+    NavMesh grid_mesh;
+    grid_mesh.add_convex_surface(
+        "grid",
+        {
+            {0.0, 0.0, 0.0}, {5.0, 0.0, 0.0}, {10.0, 0.0, 0.0},
+            {0.0, 5.0, 0.0}, {5.0, 5.0, 0.0}, {10.0, 5.0, 0.0},
+            {0.0, 10.0, 0.0}, {5.0, 10.0, 0.0}, {10.0, 10.0, 0.0},
+        },
+        {
+            {{0, 1, 4, 3}, "walkable", 1.0},
+            {{1, 2, 5, 4}, "walkable", 1.0},
+            {{3, 4, 7, 6}, "walkable", 1.0},
+            {{4, 5, 8, 7}, "walkable", 1.0},
+        }
+    );
+    check(near(grid_mesh.surface(0).vertex_clearances_m[4], 5.0, 1e-6), "center interior vertex clearance is 5.0 m");
+    check(near(grid_mesh.surface(0).vertex_clearances_m[0], 0.0, 1e-9), "corner boundary vertex clearance is 0.0 m");
+
+    // BVH-vs-brute-force clearance equivalence on a 4-quad island surface ([0,12]x[0,10] minus [4,8]x[3,7]).
+    NavMesh island_mesh;
+    island_mesh.add_convex_surface(
+        "island_floor",
+        {
+            {0.0, 0.0, 0.0}, {12.0, 0.0, 0.0}, {12.0, 10.0, 0.0}, {0.0, 10.0, 0.0},
+            {4.0, 3.0, 0.0}, {8.0, 3.0, 0.0}, {8.0, 7.0, 0.0}, {4.0, 7.0, 0.0},
+            {4.0, 0.0, 0.0}, {8.0, 0.0, 0.0}, {12.0, 3.0, 0.0}, {12.0, 7.0, 0.0},
+            {8.0, 10.0, 0.0}, {4.0, 10.0, 0.0}, {0.0, 7.0, 0.0}, {0.0, 3.0, 0.0},
+        },
+        {
+            {{0, 8, 4, 15}, "walkable", 1.0},
+            {{8, 9, 5, 4}, "walkable", 1.0},
+            {{9, 1, 10, 5}, "walkable", 1.0},
+            {{5, 10, 11, 6}, "walkable", 1.0},
+            {{6, 11, 2, 12}, "walkable", 1.0},
+            {{7, 6, 12, 13}, "walkable", 1.0},
+            {{14, 7, 13, 3}, "walkable", 1.0},
+            {{15, 4, 7, 14}, "walkable", 1.0},
+        }
+    );
+    const auto& island_surf = island_mesh.surface(0);
+    const std::vector<Vec3> probes = {
+        {2.0, 5.0, 0.0},
+        {6.0, 1.5, 0.0},
+        {6.0, 5.0, 0.0},   // inside island hole!
+        {10.5, 8.5, 0.0},
+        {-2.0, 4.0, 0.0},  // outside outer wall
+    };
+    for (const auto& pt : probes) {
+        const auto clr = gen_crowds::nav::query_clearance(island_mesh, pt, "island_floor");
+        double brute = std::numeric_limits<double>::infinity();
+        for (const auto& edge : island_surf.boundary_edges) {
+            brute = std::min(brute, gen_crowds::math::point_segment_distance_2d(pt.xy(), edge.a.xy(), edge.b.xy()));
+        }
+        check(near(std::abs(clr.signed_clearance_m), brute, 1e-9), "BVH clearance matches brute-force edge scan");
+    }
+    check(!gen_crowds::nav::query_clearance(island_mesh, {6.0, 5.0, 0.0}, "island_floor").inside, "center of island hole is outside");
+    check(gen_crowds::nav::locate_surface(island_mesh, {2.0, 5.0, 0.0}, "island_floor").polygon_index == 7, "polygon_index identifies containing quad");
+    check(gen_crowds::nav::segment_clearance(island_mesh, {2.0, 5.0, 0.0}, {10.0, 5.0, 0.0}, "island_floor") <= 0.0, "segment crossing island hole reports non-positive clearance");
+
+    // Bottleneck registration and validation.
+    BottleneckData bn;
+    bn.id = "door_1";
+    bn.surface_id = "hall";
+    bn.kind = "doorway";
+    bn.cross_section = {Vec3{4.0, 0.0, 0.0}, Vec3{4.0, 1.2, 0.0}};
+    bn.width_m = 1.2;
+    bn.lane_capacity = 1;
+    bn.has_staging_points = true;
+    bn.staging_points = {Vec3{3.0, 0.6, 0.0}, Vec3{5.0, 0.6, 0.0}};
+    mesh.add_bottleneck(bn);
+    check(mesh.bottleneck_count() == 1, "bottleneck registered");
+
+    // Reject concave polygon.
+    bool threw_concave = false;
+    try {
+        NavMesh m;
+        m.add_convex_surface(
+            "concave",
+            {{0, 0, 0}, {4, 0, 0}, {4, 4, 0}, {2, 1, 0}, {0, 4, 0}},
+            {{{0, 1, 2, 3, 4}, "walkable", 1.0}}
+        );
+    } catch (const std::invalid_argument&) {
+        threw_concave = true;
+    }
+    check(threw_concave, "concave polygon rejected");
+
+    // Reject non-manifold edge (3 triangles sharing edge 0-1).
+    bool threw_nonmanifold = false;
+    try {
+        NavMesh m;
+        m.add_surface(
+            "nonmanifold",
+            {{0, 0, 0}, {2, 0, 0}, {1, 2, 0}, {1, -2, 0}, {1, 3, 1}},
+            {{0, 1, 2}, {1, 0, 3}, {0, 1, 4}}
+        );
+    } catch (const std::invalid_argument&) {
+        threw_nonmanifold = true;
+    }
+    check(threw_nonmanifold, "non-manifold edge rejected");
+
+    // Reject XY-overlapping polygons within one ConvexNavSurface (ADR-0001).
+    bool threw_overlap = false;
+    try {
+        NavMesh m;
+        m.add_convex_surface(
+            "stacked_in_one",
+            {
+                {0, 0, 0}, {4, 0, 0}, {4, 4, 0}, {0, 4, 0},
+                {1, 1, 3}, {5, 1, 3}, {5, 5, 3}, {1, 5, 3},
+            },
+            {{{0, 1, 2, 3}, "walkable", 1.0}, {{4, 5, 6, 7}, "walkable", 1.0}}
+        );
+    } catch (const std::invalid_argument&) {
+        threw_overlap = true;
+    }
+    check(threw_overlap, "XY-overlapping polygons in one surface rejected");
+
+    // Reject Portal connecting identical surfaces (ADR-0002).
+    bool threw_same_surface_portal = false;
+    try {
+        PortalData bad_p;
+        bad_p.id = "self_portal";
+        bad_p.from_surface_id = "hall";
+        bad_p.to_surface_id = "hall";
+        bad_p.from_point = {3.0, 0.6, 0.0};
+        bad_p.to_point = {5.0, 0.6, 0.0};
+        mesh.add_portal(bad_p);
+    } catch (const std::invalid_argument&) {
+        threw_same_surface_portal = true;
+    }
+    check(threw_same_surface_portal, "same-surface portal rejected");
+
+    // Verify OnMeshSeam portal uses true surface BVH rather than synthetic bridge clearance.
+    auto seam_mesh = std::make_shared<NavMesh>();
+    seam_mesh->add_convex_surface(
+        "left_room",
+        {{0, 0, 0}, {5, 0, 0}, {5, 4, 0}, {0, 4, 0}},
+        {{{0, 1, 2, 3}, "walkable", 1.0}}
+    );
+    seam_mesh->add_convex_surface(
+        "right_room",
+        {{5, 0, 0}, {10, 0, 0}, {10, 4, 0}, {5, 4, 0}},
+        {{{0, 1, 2, 3}, "walkable", 1.0}}
+    );
+    PortalData seam_p;
+    seam_p.id = "seam_door";
+    seam_p.kind = "flat-link";
+    seam_p.geometry_mode = PortalGeometryMode::OnMeshSeam;
+    seam_p.from_surface_id = "left_room";
+    seam_p.to_surface_id = "right_room";
+    seam_p.from_point = {4.5, 2.0, 0.0};
+    seam_p.to_point = {5.5, 2.0, 0.0};
+    seam_p.width_m = 4.0;
+    seam_mesh->add_portal(seam_p);
+
+    gen_crowds::sim::AgentState st;
+    st.id = "a0";
+    st.position = {4.8, 0.5, 0.0};
+    st.surface_id = "left_room";
+    st.active_portal_id = "seam_door";
+    gen_crowds::sim::AgentParams pr;
+    gen_crowds::sim::WorldStepper seam_stepper(seam_mesh, {st}, {pr});
+    // Near x=4.8, y=0.5 on left_room [0,5]x[0,4]: nearest boundary edge is x=5.0 at distance 0.2 m,
+    // NOT synthetic bridge width/2 - lateral_offset = 2.0 - 1.5 = 0.5 m.
+    check(near(seam_stepper.states()[0].wall_clearance_m, 0.2, 1e-6), "OnMeshSeam uses surface BVH clearance");
+}
+
 void test_world_stepper_kinematics_and_vertical_sensing() {
     auto mesh = std::make_shared<NavMesh>();
     mesh->add_surface(
@@ -207,8 +417,125 @@ void test_world_stepper_kinematics_and_vertical_sensing() {
 
 }  // namespace
 
+void test_prep_bakers_and_bottlenecks() {
+    using gen_crowds::math::Vec2;
+    using gen_crowds::nav::PrepConfig;
+    using gen_crowds::nav::bake_from_polygons;
+    using gen_crowds::nav::bake_from_triangles;
+    using gen_crowds::nav::detect_bottlenecks;
+
+    // 1. Multi-patch unwelded floor with duplicate triangles + T-junction seam.
+    // Patch A: [0, 6] x [0, 6] as 2 triangles (one long edge at x=6 from y=0 to y=6).
+    // Patch B: [6, 12] x [0, 3] and [6, 12] x [3, 6] with split vertex (6, 3, 0) -> T-junction!
+    std::vector<Vec3> raw_verts = {
+        // Patch A
+        {0.0, 0.0, 0.0}, {6.0, 0.0, 0.0}, {6.0, 6.0, 0.0}, {0.0, 6.0, 0.0},
+        // Patch B1 (duplicated seam vertices within 1e-5 m)
+        {6.00001, 0.0, 0.0}, {12.0, 0.0, 0.0}, {12.0, 3.0, 0.0}, {6.0, 3.0, 0.0},
+        // Patch B2
+        {6.0, 3.0, 0.0}, {12.0, 3.0, 0.0}, {12.0, 6.0, 0.0}, {6.00001, 6.0, 0.0},
+    };
+    std::vector<TriangleIndices> raw_tris = {
+        {0, 1, 2}, {0, 2, 3},
+        {0, 1, 2},  // duplicate triangle!
+        {4, 5, 6}, {4, 6, 7},
+        {8, 9, 10}, {8, 10, 11},
+        {0, 1, 1},  // degenerate triangle!
+    };
+    const auto welded_batch = bake_from_triangles("courtyard", raw_verts, raw_tris);
+    check(welded_batch.surfaces.size() == 1, "coplanar stitched multi-patch produces 1 surface");
+    check(welded_batch.report.duplicate_triangles_dropped == 1, "duplicate triangle dropped");
+    check(welded_batch.report.dropped_degenerate_triangles == 1, "degenerate triangle dropped");
+    check(welded_batch.report.t_junction_splits >= 1, "T-junction seam split");
+    check(welded_batch.surfaces[0].polygons.size() < 6, "Hertel-Mehlhorn compressed triangle count");
+
+    NavMesh baked_mesh;
+    baked_mesh.add_convex_surface(
+        welded_batch.surfaces[0].surface_id,
+        welded_batch.surfaces[0].vertices,
+        welded_batch.surfaces[0].polygons
+    );
+    // Point right on the former T-junction seam (6.0, 3.0) must be interior with 3.0 m clearance to y=0 / y=6!
+    const auto seam_clr = gen_crowds::nav::query_clearance(baked_mesh, {6.0, 3.0, 0.0}, "courtyard");
+    check(seam_clr.inside, "T-junction seam midpoint is inside stitched surface");
+    check(near(seam_clr.signed_clearance_m, 3.0, 1e-4), "no false interior boundary along T-junction seam");
+
+    // 2. Vertically stacked overlapping floors at z = 0.0 and z = 3.0 split into 2 distinct 2.5D surfaces.
+    std::vector<Vec3> stacked_verts = {
+        {0.0, 0.0, 0.0}, {10.0, 0.0, 0.0}, {10.0, 8.0, 0.0}, {0.0, 8.0, 0.0},
+        {0.0, 0.0, 3.0}, {10.0, 0.0, 3.0}, {10.0, 8.0, 3.0}, {0.0, 8.0, 3.0},
+    };
+    std::vector<TriangleIndices> stacked_tris = {
+        {0, 1, 2}, {0, 2, 3},
+        {4, 5, 6}, {4, 6, 7},
+    };
+    const auto stacked_batch = bake_from_triangles("building", stacked_verts, stacked_tris);
+    check(stacked_batch.surfaces.size() == 2, "stacked floors split into 2 distinct 2.5D surfaces");
+    NavMesh stacked_mesh;
+    for (const auto& s : stacked_batch.surfaces) {
+        stacked_mesh.add_convex_surface(s.surface_id, s.vertices, s.polygons);
+    }
+    const auto lower_loc = gen_crowds::nav::locate_surface(stacked_mesh, {5.0, 4.0, 0.1});
+    const auto upper_loc = gen_crowds::nav::locate_surface(stacked_mesh, {5.0, 4.0, 2.9});
+    check(lower_loc.on_surface && upper_loc.on_surface, "both stacked levels query cleanly");
+    check(lower_loc.surface_id != upper_loc.surface_id, "stacked levels have distinct surface ids");
+    check(near(lower_loc.elevation_z, 0.0, 1e-6) && near(upper_loc.elevation_z, 3.0, 1e-6), "elevations preserved");
+
+    // 3. Rectangular floor [0,12]x[0,10] with interior island hole [4,8]x[3,7] via earcut.hpp.
+    const std::vector<Vec2> ext = {{0.0, 0.0}, {12.0, 0.0}, {12.0, 10.0}, {0.0, 10.0}};
+    const std::vector<std::vector<Vec2>> holes = {{{4.0, 3.0}, {8.0, 3.0}, {8.0, 7.0}, {4.0, 7.0}}};
+    const auto island_batch = bake_from_polygons("plaza_island", ext, holes, 0.0);
+    check(island_batch.surfaces.size() == 1, "island baker produces 1 surface");
+    check(island_batch.surfaces[0].polygons.size() <= 6, "island triangles merged into compact convex polygons");
+
+    NavMesh island_mesh;
+    island_mesh.add_convex_surface(
+        island_batch.surfaces[0].surface_id,
+        island_batch.surfaces[0].vertices,
+        island_batch.surfaces[0].polygons
+    );
+    const auto hole_clr = gen_crowds::nav::query_clearance(island_mesh, {6.0, 5.0, 0.0}, "plaza_island");
+    check(!hole_clr.inside && near(hole_clr.signed_clearance_m, -2.0, 1e-6), "island center clearance is -2.0 m");
+    const auto walk_clr = gen_crowds::nav::query_clearance(island_mesh, {2.0, 5.0, 0.0}, "plaza_island");
+    check(walk_clr.inside && near(walk_clr.signed_clearance_m, 2.0, 1e-6), "corridor clearance around island is 2.0 m");
+
+    // 4. Two rooms connected by a 1.20 m doorway bottleneck.
+    const std::vector<Vec2> two_room = {
+        {0.0, 0.0}, {5.0, 0.0}, {5.0, 2.4}, {6.0, 2.4}, {6.0, 0.0}, {11.0, 0.0},
+        {11.0, 6.0}, {6.0, 6.0}, {6.0, 3.6}, {5.0, 3.6}, {5.0, 6.0}, {0.0, 6.0},
+    };
+    const auto door_batch = bake_from_polygons("two_room", two_room, {}, 0.0);
+    NavMesh door_mesh;
+    door_mesh.add_convex_surface(
+        door_batch.surfaces[0].surface_id,
+        door_batch.surfaces[0].vertices,
+        door_batch.surfaces[0].polygons
+    );
+    const auto bns = detect_bottlenecks(door_mesh, "two_room", 1.60, 0.35);
+    check(bns.size() == 1, "detected exactly 1 doorway bottleneck");
+    check(near(bns[0].width_m, 1.20, 1e-4), "doorway width near 1.20 m");
+    check(bns[0].lane_capacity == 1, "1.20 m doorway at r=0.35 m has lane_capacity == 1");
+    check(bns[0].has_staging_points, "doorway bottleneck provides staging points");
+    check(
+        gen_crowds::nav::locate_surface(door_mesh, bns[0].staging_points[0], "two_room").on_surface &&
+        gen_crowds::nav::locate_surface(door_mesh, bns[0].staging_points[1], "two_room").on_surface,
+        "staging points lie on walkable surface"
+    );
+
+    // 5. Self-intersecting 2D ring rejected.
+    bool threw_bowtie = false;
+    try {
+        bake_from_polygons("bowtie", {{0, 0}, {4, 4}, {4, 0}, {0, 4}}, {}, 0.0);
+    } catch (const std::invalid_argument&) {
+        threw_bowtie = true;
+    }
+    check(threw_bowtie, "self-intersecting ring rejected");
+}
+
 int main() {
     test_nav_mesh_and_clearance();
+    test_convex_nav_surface_bvh_clearances_and_constraints();
+    test_prep_bakers_and_bottlenecks();
     test_world_stepper_kinematics_and_vertical_sensing();
     return 0;
 }

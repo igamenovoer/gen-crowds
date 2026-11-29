@@ -49,7 +49,9 @@ void WorldStepper::refresh_metrics() {
         auto& state = states_[i];
         if (!state.active_portal_id.empty()) {
             const auto portal_idx = nav_mesh_->find_portal_index(state.active_portal_id);
-            if (portal_idx.has_value()) {
+            if (portal_idx.has_value() &&
+                nav_mesh_->portal(*portal_idx).geometry_mode ==
+                    nav::PortalGeometryMode::OffMeshLink) {
                 const auto& portal = nav_mesh_->portal(*portal_idx);
                 const double lateral_offset = math::point_segment_distance_2d(
                     state.position.xy(), portal.from_point.xy(), portal.to_point.xy()
@@ -98,7 +100,9 @@ void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_
         bool portal_elevated = false;
         if (!cmd.active_portal_id.empty()) {
             const auto portal_idx = nav_mesh_->find_portal_index(cmd.active_portal_id);
-            if (portal_idx.has_value()) {
+            if (portal_idx.has_value() &&
+                nav_mesh_->portal(*portal_idx).geometry_mode ==
+                    nav::PortalGeometryMode::OffMeshLink) {
                 const auto& portal = nav_mesh_->portal(*portal_idx);
                 const bool forward = (current.surface_id == portal.from_surface_id);
                 const math::Vec3 a = forward ? portal.from_point : portal.to_point;
@@ -114,6 +118,16 @@ void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_
                 portal_elevated = true;
                 if (t >= 1.0 - 1e-6 ||
                     nav::locate_surface(*nav_mesh_, next.position, dest_surface).on_surface) {
+                    next.surface_id = dest_surface;
+                    next.active_portal_id.clear();
+                }
+            } else if (portal_idx.has_value()) {
+                // OnMeshSeam portal: stay grounded on real ConvexNavSurface BVH, switching surface once inside destination.
+                const auto& portal = nav_mesh_->portal(*portal_idx);
+                const bool forward = (current.surface_id == portal.from_surface_id);
+                const std::string& dest_surface =
+                    forward ? portal.to_surface_id : portal.from_surface_id;
+                if (nav::locate_surface(*nav_mesh_, next.position, dest_surface).on_surface) {
                     next.surface_id = dest_surface;
                     next.active_portal_id.clear();
                 }

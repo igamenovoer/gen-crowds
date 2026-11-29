@@ -42,11 +42,35 @@ inline bool is_finite(const Vec3& v) noexcept {
 
 constexpr double dot(const Vec2& a, const Vec2& b) noexcept { return a.x * b.x + a.y * b.y; }
 
+constexpr double dot(const Vec3& a, const Vec3& b) noexcept {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+constexpr Vec3 cross(const Vec3& a, const Vec3& b) noexcept {
+    return {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    };
+}
+
 constexpr double cross_z(const Vec2& a, const Vec2& b) noexcept { return a.x * b.y - a.y * b.x; }
 
 constexpr double norm_sq(const Vec2& v) noexcept { return dot(v, v); }
 
+constexpr double norm_sq(const Vec3& v) noexcept { return dot(v, v); }
+
 inline double norm(const Vec2& v) noexcept { return std::sqrt(norm_sq(v)); }
+
+inline double norm(const Vec3& v) noexcept { return std::sqrt(norm_sq(v)); }
+
+inline Vec3 normalized_or_up(const Vec3& v, double eps = 1e-12) noexcept {
+    const double len = norm(v);
+    if (len <= eps) {
+        return {0.0, 0.0, 1.0};
+    }
+    return {v.x / len, v.y / len, v.z / len};
+}
 
 inline double distance_2d(const Vec2& a, const Vec2& b) noexcept { return norm(b - a); }
 

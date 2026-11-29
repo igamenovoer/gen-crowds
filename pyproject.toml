@@ -9,7 +9,7 @@ description = "Autonomous stateful crowd simulation for general 3D scenes."
 readme = "README.md"
 requires-python = ">=3.13"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "cpp/third_party/mapbox/LICENSE"]
 dependencies = ["numpy>=2.0"]
 
 [project.urls]
