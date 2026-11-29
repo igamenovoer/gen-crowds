@@ -195,3 +195,65 @@ class PrepBakersTests(unittest.TestCase):
                 np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
                 np.array([[0, 1, 2]], dtype=np.int32),
             )
+
+    def test_bottleneck_min_width_filter_and_dense_sliver_hardening(self) -> None:
+        # Two passages: 1.20 m main doorway and 0.20 m narrow curb crevice.
+        ext = [
+            (0.0, 0.0), (5.0, 0.0), (5.0, 2.2), (6.0, 2.2), (6.0, 0.0), (11.0, 0.0),
+            (11.0, 6.2), (6.0, 6.2), (6.0, 5.8), (5.0, 5.8), (5.0, 6.2), (0.0, 6.2),
+        ]
+        pillar = [(5.0, 3.4), (6.0, 3.4), (6.0, 5.6), (5.0, 5.6)]
+        batch_all = gc.bake_from_polygons(
+            "crevice_test",
+            ext,
+            [pillar],
+            detect_bottlenecks_max_width_m=1.60,
+            detect_bottlenecks_min_width_m=0.0,
+        )
+        self.assertEqual(len(batch_all.bottlenecks), 2)
+
+        batch_filtered = gc.bake_from_polygons(
+            "crevice_filtered",
+            ext,
+            [pillar],
+            detect_bottlenecks_max_width_m=1.60,
+            detect_bottlenecks_min_width_m=0.40,
+        )
+        self.assertEqual(len(batch_filtered.bottlenecks), 1)
+        self.assertAlmostEqual(batch_filtered.bottlenecks[0].width_m, 1.20, places=3)
+
+        # Dense multi-hole ring with closely spaced near-collinear boundary vertices compiles cleanly.
+        dense_ext = [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)]
+        dense_holes = [
+            [(2.0 + i * 2.2, 3.0), (3.5 + i * 2.2, 3.0), (3.5 + i * 2.2, 3.00001), (3.5 + i * 2.2, 6.0), (2.0 + i * 2.2, 6.0)]
+            for i in range(6)
+        ]
+        dense_batch = gc.bake_from_polygons("dense_holes", dense_ext, dense_holes)
+        scene = dense_batch.to_nav_scene()
+        self.assertGreater(scene.surface_polygon_count("dense_holes"), 6)
+
+    def test_collinear_split_edge_json_roundtrip(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        verts = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.001, 1e-9, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 3.0, 0.0],
+                [0.0, 3.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        scene = (
+            gc.NavSceneBuilder()
+            .add_convex_surface("split_edge", verts, [gc.ConvexPolygon((0, 1, 2, 3, 4, 5))])
+            .build()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "split.navscene.json"
+            scene.save(path)
+            reloaded = gc.NavScene.load(path)
+            self.assertEqual(reloaded.fingerprint, scene.fingerprint)

@@ -34,6 +34,7 @@ using gen_crowds::math::Vec3;
 using gen_crowds::nav::BottleneckData;
 using gen_crowds::nav::ClearanceResult;
 using gen_crowds::nav::NavMesh;
+using gen_crowds::nav::NavMeshPathfinder;
 using gen_crowds::nav::PathResult;
 using gen_crowds::nav::PolygonInput;
 using gen_crowds::nav::PortalData;
@@ -327,6 +328,26 @@ public:
         );
     }
 
+    PathResult find_path(
+        const std::array<double, 3>& start,
+        const std::string& start_surface,
+        const std::array<double, 3>& goal,
+        const std::string& goal_surface,
+        const std::string& role,
+        double planning_radius_m
+    ) const {
+        const NavMeshPathfinder pf;
+        return pf.find_path(
+            *mesh_,
+            tuple_to_vec3(start),
+            start_surface,
+            tuple_to_vec3(goal),
+            goal_surface,
+            role,
+            planning_radius_m
+        );
+    }
+
     PathResult find_stub_path(
         const std::array<double, 3>& start,
         const std::string& start_surface,
@@ -334,10 +355,7 @@ public:
         const std::string& goal_surface,
         const std::string& role
     ) const {
-        const StubPathfinder pf;
-        return pf.find_path(
-            *mesh_, tuple_to_vec3(start), start_surface, tuple_to_vec3(goal), goal_surface, role
-        );
+        return find_path(start, start_surface, goal, goal_surface, role, 0.0);
     }
 
     std::shared_ptr<const NavMesh> mesh() const noexcept { return mesh_; }
@@ -394,6 +412,8 @@ NB_MODULE(_core, m) {
     nb::class_<PathResult>(m, "PathResult")
         .def_ro("found", &PathResult::found)
         .def_ro("portal_ids", &PathResult::portal_ids)
+        .def_ro("bottleneck_ids", &PathResult::bottleneck_ids)
+        .def_ro("total_cost", &PathResult::total_cost)
         .def_prop_ro("waypoints", [](const PathResult& r) {
             std::vector<std::array<double, 3>> out;
             out.reserve(r.waypoints.size());
@@ -616,6 +636,16 @@ NB_MODULE(_core, m) {
             nb::arg("surface_id") = ""
         )
         .def(
+            "find_path",
+            &NavWorld::find_path,
+            nb::arg("start"),
+            nb::arg("start_surface") = "",
+            nb::arg("goal"),
+            nb::arg("goal_surface") = "",
+            nb::arg("role") = "",
+            nb::arg("planning_radius_m") = 0.0
+        )
+        .def(
             "find_stub_path",
             &NavWorld::find_stub_path,
             nb::arg("start"),
@@ -685,10 +715,16 @@ NB_MODULE(_core, m) {
            double max_width_m,
            double planning_radius_m,
            double staging_offset_m,
-           const std::string& id_prefix) {
+           const std::string& id_prefix,
+           double min_width_m) {
             return gen_crowds::nav::detect_bottlenecks(
-                *world.mesh(), surface_id, max_width_m, planning_radius_m, staging_offset_m,
-                id_prefix
+                *world.mesh(),
+                surface_id,
+                max_width_m,
+                planning_radius_m,
+                staging_offset_m,
+                id_prefix,
+                min_width_m
             );
         },
         nb::arg("world"),
@@ -696,7 +732,8 @@ NB_MODULE(_core, m) {
         nb::arg("max_width_m"),
         nb::arg("planning_radius_m"),
         nb::arg("staging_offset_m") = 0.85,
-        nb::arg("id_prefix") = "bottleneck"
+        nb::arg("id_prefix") = "bottleneck",
+        nb::arg("min_width_m") = 0.0
     );
 
     nb::class_<AgentParams>(m, "AgentParams")

@@ -287,7 +287,9 @@ std::size_t NavMesh::add_convex_surface(
             }
             const double cz = math::cross_z(e1, e2);
             const double dt = math::dot(e1, e2);
-            if (cz < -1e-8 * len1 * len2) {
+            const double concave_tol =
+                std::max(1e-8 * len1 * len2, 1e-7 * std::max(len1, len2));
+            if (cz < -concave_tol) {
                 throw std::invalid_argument(
                     "Surface '" + id + "' polygon " + std::to_string(p_idx) +
                     " is concave in XY"

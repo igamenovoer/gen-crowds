@@ -7,7 +7,7 @@ Defines how callers construct, validate, and query a general 3D multi-surface na
 ## Requirements
 
 ### Requirement: Construct multi-surface 3D navigable scenes
-The system SHALL allow callers to register one or more named 3D walkable surfaces defined by finite right-handed Z-up metre vertices and either manifold triangle arrays or strictly convex polygons (3 or more vertices per polygon) with optional area tags and traversal costs, plus an axis-aligned box helper, and compile them into an immutable canonical navigable scene.
+The system SHALL allow callers to register one or more named 3D walkable surfaces defined by finite right-handed Z-up metre vertices and either manifold triangle arrays or strictly convex polygons (3 or more vertices per polygon) with optional area tags and traversal costs, plus an axis-aligned box helper, and compile them into an immutable canonical navigable scene whose convexity check tolerates sub-micrometre rounding on collinear split edges.
 
 #### Scenario: Compile a multi-level scene with surfaces, portal, and places
 - **WHEN** a caller registers two distinct walkable surfaces (such as a ground plaza and an elevated stage), adds an allowed ramp portal connecting them, registers named activity places with capacities and optional gaze targets, and builds the scene
@@ -24,6 +24,10 @@ The system SHALL allow callers to register one or more named 3D walkable surface
 #### Scenario: Reject concave, non-manifold, or XY-overlapping polygon geometry
 - **WHEN** a caller supplies a concave polygon, an edge shared by more than two polygons, or two polygons whose XY projections overlap with positive area inside a single `ConvexNavSurface`
 - **THEN** scene construction fails with a descriptive validation error identifying the invalid polygon or edge
+
+#### Scenario: Accept short collinear split edges perturbed only by canonical JSON rounding
+- **WHEN** a canonical convex surface containing a short split edge produced by T-junction stitching is saved to schema-v1 JSON (`1e-9` m float normalization) and reloaded via `NavScene.load`
+- **THEN** convexity validation accepts sub-micrometre rounding drift on the collinear vertex while continuing to reject genuine concave polygons
 
 ### Requirement: Model crossing portals with traversal permissions
 The system SHALL allow callers to define cross-surface `Portal` connectors linking two distinct registered surfaces (`from_surface_id != to_surface_id`) with explicit `kind`, `geometry_mode` (`"off_mesh_link"` or `"on_mesh_seam"`), centerline endpoints, width, directionality, allowed/blocked state, optional allowed avatar roles, `lane_capacity`, and optional `staging_points_xyz`, and SHALL reject portals referencing unknown or identical surfaces.
@@ -45,7 +49,7 @@ The system SHALL allow callers to define cross-surface `Portal` connectors linki
 - **THEN** the runtime preserves the explicit `geometry_mode` and applies synthetic bridge elevation and corridor clearance interpolation only to `"off_mesh_link"` portals
 
 ### Requirement: Provide deterministic surface lookup and boundary clearance queries
-The compiled scene SHALL provide BVH-accelerated queries for surface containment and elevation, exact distance and outward normal to the nearest walkable boundary edge, straight-line segment boundary clearance, and precomputed boundary clearances at surface vertices and shared internal polygon edges.
+The compiled scene SHALL provide BVH-accelerated queries for surface containment and elevation, exact distance and outward normal to the nearest walkable boundary edge, straight-line segment boundary clearance, precomputed boundary clearances at surface vertices and shared internal polygon edges, and clearance-aware multi-surface path queries.
 
 #### Scenario: Query surface elevation and boundary clearance on an open rectangular floor
 - **WHEN** a caller queries an interior point on a compiled `[0, 12] x [0, 10]` m surface at `z = 0.0`
@@ -58,6 +62,10 @@ The compiled scene SHALL provide BVH-accelerated queries for surface containment
 #### Scenario: Query precomputed internal edge clearance on a constricted corridor
 - **WHEN** a caller inspects shared internal polygon edges across a 1.20 m wide corridor on a compiled convex-polygon surface
 - **THEN** the scene exposes the precomputed boundary clearance of each shared edge and vertex matching exact boundary-edge distance within floating-point tolerance
+
+#### Scenario: Query a clearance-aware path with optional planning radius
+- **WHEN** a caller invokes `NavScene.find_path` with start/goal coordinates, surface identifiers, an optional role, and an optional `planning_radius_m`
+- **THEN** the scene returns a `PathQuery` containing `found`, grounded 3D `waypoints_xyz`, traversed `portal_ids`, traversed `bottleneck_ids`, and `total_cost`
 
 ### Requirement: Model same-surface bottlenecks with cross-sections and yielding staging points
 The system SHALL allow callers to register explicit `Bottleneck` constrictions on a single registered `ConvexNavSurface`, each specifying its `surface_id`, wall-to-wall `cross_section_xyz`, positive `width_m`, `lane_capacity`, approach `staging_points_xyz`, and traversal permissions (`allowed`, `allowed_roles`), and SHALL reject bottlenecks referencing unknown surfaces or invalid geometry.

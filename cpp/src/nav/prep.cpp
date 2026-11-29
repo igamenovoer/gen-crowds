@@ -846,7 +846,13 @@ PreparedSurfaceBatchData bake_from_triangles(
         const auto& vc = welded[static_cast<std::size_t>(c)];
         const double area2 = math::cross_z(vb.xy() - va.xy(), vc.xy() - va.xy());
         const double area_xy = 0.5 * std::abs(area2);
-        if (area_xy <= config.min_triangle_area_m2) {
+        const double max_edge = std::max({
+            math::distance_2d(va.xy(), vb.xy()),
+            math::distance_2d(vb.xy(), vc.xy()),
+            math::distance_2d(vc.xy(), va.xy()),
+        });
+        const double min_altitude = max_edge > 1e-12 ? (2.0 * area_xy / max_edge) : 0.0;
+        if (area_xy <= config.min_triangle_area_m2 || min_altitude <= 1e-6) {
             report.dropped_degenerate_triangles += 1;
             continue;
         }
@@ -1293,7 +1299,13 @@ PreparedSurfaceBatchData bake_from_polygons(
         const auto& vc = flat_vertices[static_cast<std::size_t>(c)];
         const double area2 = math::cross_z(vb.xy() - va.xy(), vc.xy() - va.xy());
         const double area_xy = 0.5 * std::abs(area2);
-        if (area_xy <= config.min_triangle_area_m2) {
+        const double max_edge = std::max({
+            math::distance_2d(va.xy(), vb.xy()),
+            math::distance_2d(vb.xy(), vc.xy()),
+            math::distance_2d(vc.xy(), va.xy()),
+        });
+        const double min_altitude = max_edge > 1e-12 ? (2.0 * area_xy / max_edge) : 0.0;
+        if (area_xy <= config.min_triangle_area_m2 || min_altitude <= 1e-6) {
             report.dropped_degenerate_triangles += 1;
             continue;
         }
@@ -1325,10 +1337,14 @@ std::vector<BottleneckData> detect_bottlenecks(
     double max_width_m,
     double planning_radius_m,
     double staging_offset_m,
-    std::string_view id_prefix
+    std::string_view id_prefix,
+    double min_width_m
 ) {
     if (!std::isfinite(max_width_m) || max_width_m <= 0.0) {
         throw std::invalid_argument("max_width_m must be positive and finite");
+    }
+    if (!std::isfinite(min_width_m) || min_width_m < 0.0 || min_width_m > max_width_m) {
+        throw std::invalid_argument("min_width_m must be finite and satisfy 0 <= min_width_m <= max_width_m");
     }
     if (!std::isfinite(planning_radius_m) || planning_radius_m <= 0.0) {
         throw std::invalid_argument("planning_radius_m must be positive and finite");
@@ -1494,7 +1510,7 @@ std::vector<BottleneckData> detect_bottlenecks(
                 }
             }
 
-            if (pin_width > max_width_m + 1e-9) {
+            if (pin_width > max_width_m + 1e-9 || pin_width + 1e-9 < min_width_m) {
                 continue;
             }
             edges.push_back({u, v, pin_a, pin_b, (pin_a + pin_b) * 0.5, pin_width});

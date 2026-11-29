@@ -52,6 +52,10 @@ class PathResult:
     @property
     def portal_ids(self) -> list[str]: ...
     @property
+    def bottleneck_ids(self) -> list[str]: ...
+    @property
+    def total_cost(self) -> float: ...
+    @property
     def waypoints(self) -> list[tuple[float, float, float]]: ...
 
 class BottleneckData:
@@ -225,6 +229,15 @@ class NavWorld:
         b: Sequence[float],
         surface_id: str = "",
     ) -> float: ...
+    def find_path(
+        self,
+        start: Sequence[float],
+        start_surface: str = "",
+        goal: Sequence[float] = ...,
+        goal_surface: str = "",
+        role: str = "",
+        planning_radius_m: float = 0.0,
+    ) -> PathResult: ...
     def find_stub_path(
         self,
         start: Sequence[float],
@@ -254,6 +267,7 @@ def detect_bottlenecks(
     planning_radius_m: float,
     staging_offset_m: float = 0.85,
     id_prefix: str = "bottleneck",
+    min_width_m: float = 0.0,
 ) -> list[BottleneckData]: ...
 
 class AgentParams:

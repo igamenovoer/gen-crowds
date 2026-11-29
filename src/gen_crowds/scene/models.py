@@ -119,11 +119,13 @@ class ClearanceQuery:
 
 @dataclass(frozen=True, slots=True)
 class PathQuery:
-    """Result of a strategic route query across surfaces and portals."""
+    """Result of a clearance-aware route query across surfaces, bottlenecks, and portals."""
 
     found: bool
     waypoints_xyz: tuple[tuple[float, float, float], ...]
     portal_ids: tuple[str, ...]
+    bottleneck_ids: tuple[str, ...] = ()
+    total_cost: float = 0.0
 
 
 class NavScene:
@@ -307,19 +309,27 @@ class NavScene:
     def find_path(
         self,
         start_xyz: Sequence[float],
-        start_surface: str,
-        goal_xyz: Sequence[float],
-        goal_surface: str,
+        start_surface: str = "",
+        goal_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+        goal_surface: str = "",
         *,
         role: str = "",
+        planning_radius_m: float = 0.0,
     ) -> PathQuery:
         start = _as_vec3(start_xyz, "start_xyz")
         goal = _as_vec3(goal_xyz, "goal_xyz")
-        res = self._nav_world.find_stub_path(start, start_surface, goal, goal_surface, role)
+        radius = float(planning_radius_m)
+        if not np.isfinite(radius) or radius < 0.0:
+            raise ValueError(f"planning_radius_m must be finite and non-negative, got {radius!r}")
+        res = self._nav_world.find_path(
+            start, start_surface, goal, goal_surface, role, radius
+        )
         return PathQuery(
-            found=res.found,
+            found=bool(res.found),
             waypoints_xyz=tuple((float(p[0]), float(p[1]), float(p[2])) for p in res.waypoints),
             portal_ids=tuple(res.portal_ids),
+            bottleneck_ids=tuple(res.bottleneck_ids),
+            total_cost=float(res.total_cost),
         )
 
     def save(self, path: str | Path) -> Path:

@@ -71,7 +71,8 @@ std::vector<BottleneckData> detect_bottlenecks(
     double max_width_m,
     double planning_radius_m,
     double staging_offset_m = 0.85,
-    std::string_view id_prefix = "bottleneck"
+    std::string_view id_prefix = "bottleneck",
+    double min_width_m = 0.0
 );
 
 }  // namespace gen_crowds::nav

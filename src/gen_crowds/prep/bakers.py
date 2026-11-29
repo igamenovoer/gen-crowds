@@ -78,6 +78,7 @@ def _wrap_batch(
     *,
     tags: Mapping[str, str] | None = None,
     detect_bottlenecks_max_width_m: float | None = None,
+    detect_bottlenecks_min_width_m: float = 0.0,
     bottleneck_planning_radius_m: float = 0.35,
     bottleneck_staging_offset_m: float = 0.85,
 ) -> PreparedSurfaceBatch:
@@ -119,6 +120,7 @@ def _wrap_batch(
                 detect_bottlenecks(
                     prepared,
                     max_width_m=detect_bottlenecks_max_width_m,
+                    min_width_m=detect_bottlenecks_min_width_m,
                     planning_radius_m=bottleneck_planning_radius_m,
                     staging_offset_m=bottleneck_staging_offset_m,
                     id_prefix=prefix,
@@ -140,6 +142,7 @@ def bake_from_triangles(
     config: PrepConfig | None = None,
     tags: Mapping[str, str] | None = None,
     detect_bottlenecks_max_width_m: float | None = None,
+    detect_bottlenecks_min_width_m: float = 0.0,
     bottleneck_planning_radius_m: float = 0.35,
     bottleneck_staging_offset_m: float = 0.85,
 ) -> PreparedSurfaceBatch:
@@ -158,6 +161,7 @@ def bake_from_triangles(
         raw_batch,
         tags=tags,
         detect_bottlenecks_max_width_m=detect_bottlenecks_max_width_m,
+        detect_bottlenecks_min_width_m=detect_bottlenecks_min_width_m,
         bottleneck_planning_radius_m=bottleneck_planning_radius_m,
         bottleneck_staging_offset_m=bottleneck_staging_offset_m,
     )
@@ -172,6 +176,7 @@ def bake_from_polygons(
     config: PrepConfig | None = None,
     tags: Mapping[str, str] | None = None,
     detect_bottlenecks_max_width_m: float | None = None,
+    detect_bottlenecks_min_width_m: float = 0.0,
     bottleneck_planning_radius_m: float = 0.35,
     bottleneck_staging_offset_m: float = 0.85,
 ) -> PreparedSurfaceBatch:
@@ -185,6 +190,7 @@ def bake_from_polygons(
         raw_batch,
         tags=tags,
         detect_bottlenecks_max_width_m=detect_bottlenecks_max_width_m,
+        detect_bottlenecks_min_width_m=detect_bottlenecks_min_width_m,
         bottleneck_planning_radius_m=bottleneck_planning_radius_m,
         bottleneck_staging_offset_m=bottleneck_staging_offset_m,
     )
@@ -195,6 +201,7 @@ def detect_bottlenecks(
     *,
     surface_id: str | None = None,
     max_width_m: float = 1.60,
+    min_width_m: float = 0.0,
     planning_radius_m: float = 0.35,
     staging_offset_m: float = 0.85,
     id_prefix: str = "bottleneck",
@@ -216,6 +223,7 @@ def detect_bottlenecks(
             float(planning_radius_m),
             float(staging_offset_m),
             str(id_prefix),
+            float(min_width_m),
         )
         return tuple(_from_core_bottleneck(b) for b in raw)
 
@@ -241,5 +249,6 @@ def detect_bottlenecks(
         float(planning_radius_m),
         float(staging_offset_m),
         str(id_prefix),
+        float(min_width_m),
     )
     return tuple(_from_core_bottleneck(b) for b in raw)

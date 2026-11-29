@@ -17,7 +17,11 @@ Use `gen_crowds.prep` to bake raw external geometry into validated canonical sur
 
 - **`bake_from_triangles(surface_id, vertices_xyz, triangles, config=PrepConfig())`:** Runs 3D spatial vertex welding (`weld_eps_m`), degenerate/duplicate/slope filtering, deterministic T-junction edge splitting (`fix_t_junctions=True`, `t_junction_eps_m=1e-4`), non-manifold cleanup, automatic 2.5D vertical-layer partitioning for vertically stacked overlapping floors, and Hertel-Mehlhorn greedy coplanar convex merging. Returns a `PreparedSurfaceBatch` (`surfaces`, `report`, optional `bottlenecks`).
 - **`bake_from_polygons(surface_id, exterior_xy, holes_xy=(), elevation_z=0.0, config=PrepConfig())`:** Simplifies near-duplicate vertices, validates simple non-intersecting exterior and hole rings, triangulates via vendored single-header `mapbox/earcut.hpp` (ISC), and runs Hertel-Mehlhorn convex merging.
-- **`detect_bottlenecks(target, max_width_m=1.60, planning_radius_m=0.35)`:** Identifies narrow wall-to-wall constrictions on a `NavScene`, `PreparedNavSurface`, or `ConvexNavSurface`, refines diagonal tunnel edges to orthogonal wall-to-wall cross-sections, clusters adjacent constricted edges, computes `lane_capacity` (`0` when impassable `< 2 * planning_radius_m`), and derives walkable approach `staging_points_xyz`.
+- **`detect_bottlenecks(target, max_width_m=1.60, min_width_m=0.0, planning_radius_m=0.35)`:** Identifies narrow wall-to-wall constrictions between `min_width_m` and `max_width_m` on a `NavScene`, `PreparedNavSurface`, or `ConvexNavSurface`, refines diagonal tunnel edges to orthogonal wall-to-wall cross-sections, clusters adjacent constricted edges, computes `lane_capacity` (`0` when impassable `< 2 * planning_radius_m`), and derives walkable approach `staging_points_xyz`.
+
+## Clearance-Aware Global Pathfinding (`NavScene.find_path`)
+
+`NavScene.find_path(start_xyz, start_surface="", goal_xyz=..., goal_surface="", *, role="", planning_radius_m=0.0)` runs C++20 unified multi-surface A* across convex polygons and permitted `Portal`s followed by corner-offset Simple Stupid Funnel path smoothing and continuous `segment_clearance` verification. Passing `planning_radius_m > 0` prunes doorways, gaps, and portals narrower than `2 * planning_radius_m`, offsets reflex obstacle corners outward to prevent corner cutting, inserts 3D slope breakpoints along ramps, and returns a `PathQuery` (`found`, grounded 3D `waypoints_xyz`, traversed `portal_ids`, traversed `bottleneck_ids`, and `total_cost`).
 
 ## Portable JSON Schema v1 and SHA-256 Fingerprinting
 
@@ -64,5 +68,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert reloaded.fingerprint == nav_scene.fingerprint
     assert len(reloaded.bottlenecks) == 1
     assert reloaded.locate_surface((5.5, 3.0, 0.0)).on_surface
-    print(reloaded.fingerprint, batch.report.output_polygons, reloaded.get_bottleneck("bottleneck_0").width_m)
+    route = reloaded.find_path((2.5, 3.0, 0.0), "hall", (8.5, 3.0, 0.0), "hall", planning_radius_m=0.35)
+    assert route.found and len(route.bottleneck_ids) == 1
+    print(reloaded.fingerprint, batch.report.output_polygons, reloaded.get_bottleneck("bottleneck_0").width_m, round(route.total_cost, 2))
 ```

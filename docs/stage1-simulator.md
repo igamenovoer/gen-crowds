@@ -55,8 +55,8 @@ print(trace.audit.fingerprint, trace.audit.min_wall_clearance_m)
 
 ## Stub-mode operating limits
 
-The current Stage 1 implementation ships `SimConfig(steering="stub")` backed by the C++20 `WorldStepper` baseline kinematic integrator:
+The current Stage 1 implementation ships `SimConfig(steering="stub")` backed by the C++20 `NavMeshPathfinder` (clearance-aware multi-surface A* + corner-offset Simple Stupid Funnel) and `WorldStepper` baseline kinematic integrator:
 
-- **No obstacle or multi-agent collision avoidance yet:** The `"stub"` kernel steers smoothly toward active targets under speed, acceleration, deceleration, and yaw-rate bounds, routes across allowed portals, and computes exact BVH-accelerated wall and pairwise clearance audits, but does not steer around interior holes or neighboring avatars.
-- **Explicit errors for unimplemented kernels:** Requesting `steering="powerlaw"` or `steering="orca"` raises `NotImplementedError` rather than falling back to `"stub"`.
-- **Pathfinding and doorway arbitration follow next:** Multi-polygon clearance-aware A* + corner-offset Simple Stupid Funnel pathfinding (Slice 2), PowerLaw/ORCA steering with hard clearance projection (Slice 3), and active `PortalArbiter` yielding over `Portal` and `Bottleneck` constraints (Slice 4) build directly on the canonical `NavScene` foundation.
+- **Obstacle-safe single-agent routing with cached waypoints:** Under `steering="stub"`, `Simulation` plans clearance-aware multi-waypoint routes around interior holes, through passable doorways (`width >= 2 * planning_radius_m`), and across permitted cross-surface portals, advancing smoothly under speed, acceleration, deceleration, and yaw-rate bounds while computing exact BVH-accelerated wall and pairwise clearance audits every tick.
+- **No multi-agent local collision avoidance yet:** The `"stub"` kernel does not steer around neighboring avatars or apply hard per-tick clearance projection; requesting `steering="powerlaw"` or `steering="orca"` raises `NotImplementedError` rather than falling back to `"stub"`.
+- **Local avoidance and doorway arbitration follow next:** PowerLaw/ORCA anticipatory steering with hard clearance projection (Slice 3) and active `PortalArbiter` yielding over `Portal` and `Bottleneck` constraints (Slice 4) build directly on the canonical `NavScene` and Slice 2 pathfinding layers.

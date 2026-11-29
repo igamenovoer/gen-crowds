@@ -530,12 +530,205 @@ void test_prep_bakers_and_bottlenecks() {
         threw_bowtie = true;
     }
     check(threw_bowtie, "self-intersecting ring rejected");
+
+    // 6. Short collinear split edge perturbed by 1e-9 m JSON rounding stays accepted; genuine notch rejected.
+    {
+        NavMesh rounded_mesh;
+        std::vector<Vec3> verts = {
+            {0.0, 0.0, 0.0},
+            {2.0, 0.0, 0.0},
+            {2.001, 1e-9, 0.0},  // 1 mm split edge perturbed inward by 1 nm
+            {4.0, 0.0, 0.0},
+            {4.0, 3.0, 0.0},
+            {0.0, 3.0, 0.0},
+        };
+        gen_crowds::nav::PolygonInput pin;
+        pin.vertex_indices = {0, 1, 2, 3, 4, 5};
+        rounded_mesh.add_convex_surface("rounded_collinear", verts, {pin});
+        check(rounded_mesh.surface(0).polygons.size() == 1, "sub-micron collinear rounding tolerated");
+
+        NavMesh real_concave;
+        verts[2] = {2.001, 1e-3, 0.0};  // 1 mm genuine inward notch
+        bool threw_notch = false;
+        try {
+            real_concave.add_convex_surface("real_notch", verts, {pin});
+        } catch (const std::invalid_argument&) {
+            threw_notch = true;
+        }
+        check(threw_notch, "genuine concave notch still rejected");
+    }
+
+    // 7. Bottleneck min_width_m filters narrow crevices while keeping valid doorways.
+    {
+        const auto bns_filtered = detect_bottlenecks(door_mesh, "two_room", 1.60, 0.35, 0.85, "bn", 1.30);
+        check(bns_filtered.empty(), "min_width_m=1.30 excludes 1.20 m doorway");
+        const auto bns_kept = detect_bottlenecks(door_mesh, "two_room", 1.60, 0.35, 0.85, "bn", 0.50);
+        check(bns_kept.size() == 1, "min_width_m=0.50 keeps 1.20 m doorway");
+    }
+}
+
+void test_clearance_aware_pathfinding_and_funnel() {
+    using gen_crowds::math::Vec2;
+    using gen_crowds::math::Vec3;
+    using gen_crowds::nav::NavMesh;
+    using gen_crowds::nav::NavMeshPathfinder;
+    using gen_crowds::nav::PortalData;
+    using gen_crowds::nav::PortalGeometryMode;
+    using gen_crowds::nav::TriangleIndices;
+    using gen_crowds::nav::bake_from_polygons;
+    using gen_crowds::nav::bake_from_triangles;
+    using gen_crowds::nav::detect_bottlenecks;
+    using gen_crowds::nav::locate_surface;
+    using gen_crowds::nav::segment_clearance;
+
+    const NavMeshPathfinder pf;
+
+    // 1. Rectangular courtyard [0,12]x[0,10] with interior island hole [4,8]x[3,7].
+    {
+        const std::vector<Vec2> ext = {{0.0, 0.0}, {12.0, 0.0}, {12.0, 10.0}, {0.0, 10.0}};
+        const std::vector<std::vector<Vec2>> holes = {{{4.0, 3.0}, {8.0, 3.0}, {8.0, 7.0}, {4.0, 7.0}}};
+        const auto batch = bake_from_polygons("courtyard", ext, holes, 0.0);
+        NavMesh mesh;
+        mesh.add_convex_surface("courtyard", batch.surfaces[0].vertices, batch.surfaces[0].polygons);
+
+        // Straight line from (2, 5) to (10, 5) passes through the island hole; pathfinder must detour around it!
+        const double r = 0.35;
+        const auto res = pf.find_path(mesh, {2.0, 5.0, 0.0}, "courtyard", {10.0, 5.0, 0.0}, "courtyard", "", r);
+        check(res.found, "island detour path found");
+        check(res.waypoints.size() >= 3, "island detour has intermediate corner waypoints");
+        check(res.total_cost > 8.0, "detour cost exceeds straight-line blocked distance");
+        for (std::size_t i = 0; i + 1 < res.waypoints.size(); ++i) {
+            const double sclr = segment_clearance(mesh, res.waypoints[i], res.waypoints[i + 1], "courtyard");
+            check(sclr >= r - 2e-3, "island detour segment maintains continuous >= 0.35 m clearance");
+        }
+
+        // Sharp 90-degree corner bend: (2, 5) -> (6, 1.5) around corner (4, 3).
+        const auto bend = pf.find_path(mesh, {2.0, 5.0, 0.0}, "courtyard", {6.0, 1.5, 0.0}, "courtyard", "", r);
+        check(bend.found, "90-degree island corner bend found");
+        for (std::size_t i = 0; i + 1 < bend.waypoints.size(); ++i) {
+            const double sclr = segment_clearance(mesh, bend.waypoints[i], bend.waypoints[i + 1], "courtyard");
+            check(sclr >= r - 2e-3, "90-degree corner bend preserves continuous >= 0.35 m clearance");
+        }
+
+        // Zero-radius topological query succeeds cleanly too.
+        const auto topo = pf.find_path(mesh, {2.0, 5.0, 0.0}, "courtyard", {10.0, 5.0, 0.0}, "courtyard", "", 0.0);
+        check(topo.found && topo.waypoints.size() >= 3, "zero-radius topological path succeeds");
+
+        // Negative or NaN planning radius raises invalid_argument.
+        bool threw_neg = false;
+        try {
+            (void)pf.find_path(mesh, {2.0, 5.0, 0.0}, "courtyard", {10.0, 5.0, 0.0}, "courtyard", "", -0.1);
+        } catch (const std::invalid_argument&) {
+            threw_neg = true;
+        }
+        check(threw_neg, "negative planning_radius_m rejected");
+
+        // Off-surface goal (inside hole) returns found=false cleanly.
+        const auto unreach = pf.find_path(mesh, {2.0, 5.0, 0.0}, "courtyard", {6.0, 5.0, 0.0}, "courtyard", "", r);
+        check(!unreach.found && unreach.waypoints.empty(), "off-surface hole goal returns unfound");
+    }
+
+    // 2. Two rooms connected by BOTH a 1.20 m doorway (y in [2.2, 3.4]) and a 0.55 m north gap (y in [5.45, 6.00]).
+    {
+        const std::vector<Vec2> ext = {
+            {0.0, 0.0}, {5.0, 0.0}, {5.0, 2.2}, {6.0, 2.2}, {6.0, 0.0}, {11.0, 0.0},
+            {11.0, 6.4}, {6.0, 6.4}, {6.0, 6.0}, {5.0, 6.0}, {5.0, 6.4}, {0.0, 6.4},
+        };
+        const std::vector<std::vector<Vec2>> holes = {{{5.0, 3.4}, {6.0, 3.4}, {6.0, 5.45}, {5.0, 5.45}}};
+        const auto batch = bake_from_polygons("two_rooms", ext, holes, 0.0);
+        NavMesh mesh;
+        mesh.add_convex_surface("two_rooms", batch.surfaces[0].vertices, batch.surfaces[0].polygons);
+        const auto bns = detect_bottlenecks(mesh, "two_rooms", 1.60, 0.35);
+        for (const auto& bn : bns) {
+            mesh.add_bottleneck(bn);
+        }
+
+        // Start & goal near the north side (y = 5.7): straight shortcut is the 0.55 m gap!
+        // At r = 0.35 m, must reject the 0.55 m gap and detour south through the 1.20 m doorway!
+        const auto r35 = pf.find_path(mesh, {2.0, 5.7, 0.0}, "two_rooms", {9.0, 5.7, 0.0}, "two_rooms", "", 0.35);
+        check(r35.found, "doorway path found at r=0.35 m");
+        bool passed_south_door = false;
+        for (const auto& wp : r35.waypoints) {
+            if (wp.y < 4.0) {
+                passed_south_door = true;
+            }
+        }
+        check(passed_south_door, "r=0.35 m rejects 0.55 m gap and routes through 1.20 m doorway");
+        check(!r35.bottleneck_ids.empty(), "traversed bottleneck id recorded");
+        for (std::size_t i = 0; i + 1 < r35.waypoints.size(); ++i) {
+            const double sclr = segment_clearance(mesh, r35.waypoints[i], r35.waypoints[i + 1], "two_rooms");
+            check(sclr >= 0.35 - 2e-3, "doorway route maintains >= 0.35 m clearance");
+        }
+
+        // At r = 0.65 m (> 1.20/2), BOTH passages are too narrow -> unfound!
+        const auto r65 = pf.find_path(mesh, {2.0, 5.7, 0.0}, "two_rooms", {9.0, 5.7, 0.0}, "two_rooms", "", 0.65);
+        check(!r65.found, "r=0.65 m rejects both 0.55 m and 1.20 m doorways");
+    }
+
+    // 3. Multi-level portal cost selection, role gating, and sloped ramp 3D elevation grounding.
+    {
+        NavMesh multi;
+        // Ground plaza [0, 12] x [0, 8] at z=0 plus sloped ramp x in [12, 17], y in [2, 6], z: 0 -> 1.5
+        std::vector<Vec3> ground_verts = {
+            {0, 0, 0}, {12, 0, 0}, {12, 8, 0}, {0, 8, 0},
+            {12, 2, 0}, {17, 2, 1.5}, {17, 6, 1.5}, {12, 6, 0},
+        };
+        std::vector<TriangleIndices> ground_tris = {
+            {0, 1, 2}, {0, 2, 3}, {4, 5, 6}, {4, 6, 7},
+        };
+        const auto gbatch = bake_from_triangles("ground", ground_verts, ground_tris);
+        multi.add_convex_surface("ground", gbatch.surfaces[0].vertices, gbatch.surfaces[0].polygons);
+        // Upper deck [0, 12] x [0, 8] at z=3.0
+        multi.add_surface(
+            "upper",
+            {{0, 0, 3}, {12, 0, 3}, {12, 8, 3}, {0, 8, 3}},
+            {{0, 1, 2}, {0, 2, 3}}
+        );
+
+        // Near staff-only portal at x=2, far public portal at x=10.
+        PortalData staff_p;
+        staff_p.id = "near_staff_lift";
+        staff_p.from_surface_id = "ground";
+        staff_p.to_surface_id = "upper";
+        staff_p.from_point = {2.0, 4.0, 0.0};
+        staff_p.to_point = {2.0, 4.0, 3.0};
+        staff_p.width_m = 1.2;
+        staff_p.allowed_roles = {"staff"};
+        multi.add_portal(staff_p);
+
+        PortalData public_p;
+        public_p.id = "far_public_stair";
+        public_p.from_surface_id = "ground";
+        public_p.to_surface_id = "upper";
+        public_p.from_point = {10.0, 4.0, 0.0};
+        public_p.to_point = {10.0, 4.0, 3.0};
+        public_p.width_m = 1.6;
+        multi.add_portal(public_p);
+
+        const auto staff_res = pf.find_path(multi, {1.5, 4.0, 0.0}, "ground", {2.5, 4.0, 3.0}, "upper", "staff", 0.35);
+        check(staff_res.found && staff_res.portal_ids.size() == 1 && staff_res.portal_ids[0] == "near_staff_lift",
+              "staff selects lower-cost near_staff_lift");
+
+        const auto visitor_res = pf.find_path(multi, {1.5, 4.0, 0.0}, "ground", {2.5, 4.0, 3.0}, "upper", "visitor", 0.35);
+        check(visitor_res.found && visitor_res.portal_ids.size() == 1 && visitor_res.portal_ids[0] == "far_public_stair",
+              "visitor skips restricted lift and routes via far_public_stair");
+        check(visitor_res.total_cost > staff_res.total_cost, "detour portal has higher total_cost");
+
+        // Sloped ramp grounding: path from flat ground (6, 4, 0) up ramp to (16, 4, 1.2) inserts slope breakpoint.
+        const auto ramp_res = pf.find_path(multi, {6.0, 4.0, 0.0}, "ground", {16.0, 4.0, 1.2}, "ground", "", 0.35);
+        check(ramp_res.found && ramp_res.waypoints.size() >= 3, "sloped ramp inserts elevation breakpoint");
+        for (const auto& wp : ramp_res.waypoints) {
+            const auto loc = locate_surface(multi, wp, "ground");
+            check(loc.on_surface && near(wp.z, loc.elevation_z, 1e-3), "ramp waypoint grounded to surface Z");
+        }
+    }
 }
 
 int main() {
     test_nav_mesh_and_clearance();
     test_convex_nav_surface_bvh_clearances_and_constraints();
     test_prep_bakers_and_bottlenecks();
+    test_clearance_aware_pathfinding_and_funnel();
     test_world_stepper_kinematics_and_vertical_sensing();
     return 0;
 }

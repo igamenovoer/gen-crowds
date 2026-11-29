@@ -45,6 +45,19 @@ class StepSnapshot:
     decisions: Mapping[str, MindDecision]
 
 
+@dataclass
+class _ActiveRoute:
+    """Cached multi-waypoint route state for one avatar."""
+
+    goal_xyz: tuple[float, float, float]
+    goal_surface_id: str
+    waypoints_xyz: tuple[tuple[float, float, float], ...]
+    waypoint_surfaces: tuple[str, ...]
+    waypoint_portals: tuple[str | None, ...]
+    waypoint_index: int
+    found: bool
+
+
 def _steering_enum(name: SteeringBackend) -> _core.SteeringKind:
     if name == "stub":
         return _core.SteeringKind.STUB
@@ -155,6 +168,8 @@ class Simulation:
             for _ in self._specs
         ]
         self._pending_events: list[list[str]] = [[] for _ in self._specs]
+        self._active_routes: list[_ActiveRoute | None] = [None for _ in self._specs]
+        self._path_replan_counts: list[int] = [0 for _ in self._specs]
 
         # Trace recording buffers (frame 0 recorded at t = 0.0).
         self._timestamps_s: list[float] = []
@@ -292,10 +307,76 @@ class Simulation:
         for i, spec in enumerate(self._specs):
             self._active_decisions[i] = arbitrated[spec.avatar_id]
 
+    def _plan_route(
+        self,
+        index: int,
+        state: _core.AgentState,
+        target_xyz: tuple[float, float, float],
+        target_surface: str,
+    ) -> _ActiveRoute:
+        spec = self._specs[index]
+        self._path_replan_counts[index] += 1
+        path = self._scene.find_path(
+            state.position,
+            state.surface_id,
+            target_xyz,
+            target_surface,
+            role=spec.profile.role,
+            planning_radius_m=spec.profile.planning_radius_m,
+        )
+        if not path.found or not path.waypoints_xyz:
+            return _ActiveRoute(
+                goal_xyz=target_xyz,
+                goal_surface_id=target_surface,
+                waypoints_xyz=(),
+                waypoint_surfaces=(),
+                waypoint_portals=(),
+                waypoint_index=0,
+                found=False,
+            )
+
+        waypoints = path.waypoints_xyz
+        wp_surfaces: list[str] = [state.surface_id]
+        wp_portals: list[str | None] = [None]
+        cur_surf = state.surface_id
+        portal_cursor = 0
+
+        for k in range(1, len(waypoints)):
+            prev_wp = waypoints[k - 1]
+            cur_wp = waypoints[k]
+            matched_portal: str | None = None
+            if portal_cursor < len(path.portal_ids):
+                portal = self._scene.get_portal(path.portal_ids[portal_cursor])
+                forward = cur_surf == portal.from_surface_id
+                enter_pt = portal.from_point_xyz if forward else portal.to_point_xyz
+                exit_pt = portal.to_point_xyz if forward else portal.from_point_xyz
+                dest_surf = portal.to_surface_id if forward else portal.from_surface_id
+                d_prev_enter = math.dist(prev_wp, enter_pt)
+                d_cur_exit = math.dist(cur_wp, exit_pt)
+                d_enter_exit = math.dist(enter_pt, exit_pt)
+                if (d_prev_enter <= 1e-2 and (d_cur_exit <= 1e-2 or d_enter_exit <= 1e-2)) or (
+                    k == len(waypoints) - 1 and d_cur_exit <= 1e-2 and d_enter_exit <= 1e-2
+                ):
+                    matched_portal = portal.portal_id
+                    cur_surf = dest_surf
+                    portal_cursor += 1
+            wp_surfaces.append(cur_surf)
+            wp_portals.append(matched_portal)
+
+        start_wp_idx = 1 if len(waypoints) > 1 else 0
+        return _ActiveRoute(
+            goal_xyz=target_xyz,
+            goal_surface_id=target_surface,
+            waypoints_xyz=waypoints,
+            waypoint_surfaces=tuple(wp_surfaces),
+            waypoint_portals=tuple(wp_portals),
+            waypoint_index=start_wp_idx,
+            found=True,
+        )
+
     def _build_steering_command(
         self, index: int, state: _core.AgentState, decision: MindDecision
     ) -> _core.SteeringCommand:
-        spec = self._specs[index]
         cmd = _core.SteeringCommand()
 
         if decision.gaze_target_xyz is not None:
@@ -303,6 +384,7 @@ class Simulation:
             cmd.gaze_target_xyz = decision.gaze_target_xyz
 
         if decision.mode != "move" or decision.target_xyz is None:
+            self._active_routes[index] = None
             cmd.active_move = False
             cmd.preferred_speed_mps = 0.0
             return cmd
@@ -313,40 +395,62 @@ class Simulation:
             loc = self._scene.locate_surface(target_xyz)
             target_surface = loc.surface_id
 
-        active_portal_id = decision.portal_id or ""
-        move_target = target_xyz
+        route = self._active_routes[index]
+        needs_replan = (
+            route is None
+            or route.goal_surface_id != target_surface
+            or math.dist(route.goal_xyz, target_xyz) > 1e-4
+        )
+        if not needs_replan and route is not None and route.found:
+            idx = min(route.waypoint_index, len(route.waypoints_xyz) - 1)
+            active_portal = route.waypoint_portals[idx]
+            valid_surfaces = {route.waypoint_surfaces[idx]}
+            if active_portal is not None and idx > 0:
+                valid_surfaces.add(route.waypoint_surfaces[idx - 1])
+            if state.surface_id and state.surface_id not in valid_surfaces:
+                needs_replan = True
 
-        if target_surface and target_surface != state.surface_id:
-            path = self._scene.find_path(
-                state.position,
-                state.surface_id,
-                target_xyz,
-                target_surface,
-                role=spec.profile.role,
-            )
-            if not path.found:
-                self._pending_events[index].append("portal_blocked")
-                cmd.active_move = False
-                cmd.preferred_speed_mps = 0.0
-                return cmd
-            if path.portal_ids:
-                portal = self._scene.get_portal(path.portal_ids[0])
-                forward = state.surface_id == portal.from_surface_id
-                entry_pt = portal.from_point_xyz if forward else portal.to_point_xyz
-                exit_pt = portal.to_point_xyz if forward else portal.from_point_xyz
-                dist_entry = math.hypot(
-                    entry_pt[0] - state.position[0], entry_pt[1] - state.position[1]
-                )
-                if dist_entry > self._config.goal_tolerance_m and state.active_portal_id != portal.portal_id:
-                    move_target = entry_pt
-                else:
-                    move_target = exit_pt
-                    active_portal_id = portal.portal_id
+        if needs_replan:
+            route = self._plan_route(index, state, target_xyz, target_surface)
+            self._active_routes[index] = route
+
+        assert route is not None
+        if not route.found or not route.waypoints_xyz:
+            self._pending_events[index].append("portal_blocked")
+            cmd.active_move = False
+            cmd.preferred_speed_mps = 0.0
+            return cmd
+
+        # Advance intermediate waypoints cleanly (respecting portal entry/exit handoffs).
+        intermediate_tol = max(0.22, min(0.45, 0.85 * self._config.goal_tolerance_m))
+        portal_entry_tol = min(0.20, self._config.goal_tolerance_m)
+        while route.waypoint_index + 1 < len(route.waypoints_xyz):
+            idx = route.waypoint_index
+            wp = route.waypoints_xyz[idx]
+            next_is_portal = route.waypoint_portals[idx + 1] is not None
+            tol = portal_entry_tol if next_is_portal else intermediate_tol
+            d_xy = math.hypot(wp[0] - state.position[0], wp[1] - state.position[1])
+
+            if d_xy <= tol and (not state.surface_id or state.surface_id == route.waypoint_surfaces[idx]):
+                route.waypoint_index += 1
+                continue
+            break
+
+        idx = min(route.waypoint_index, len(route.waypoints_xyz) - 1)
+        move_target = route.waypoints_xyz[idx]
+        wp_target_surface = route.waypoint_surfaces[idx] or target_surface
+        wp_portal = route.waypoint_portals[idx]
+        if decision.portal_id:
+            active_portal_id = decision.portal_id
+        elif wp_portal and state.surface_id != wp_target_surface:
+            active_portal_id = wp_portal
+        else:
+            active_portal_id = ""
 
         cmd.active_move = True
         cmd.target_xyz = move_target
         cmd.preferred_speed_mps = float(decision.preferred_speed_mps)
-        cmd.target_surface_id = target_surface
+        cmd.target_surface_id = wp_target_surface
         cmd.active_portal_id = active_portal_id
         return cmd
 
