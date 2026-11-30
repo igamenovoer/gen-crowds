@@ -170,6 +170,8 @@ class Simulation:
         self._pending_events: list[list[str]] = [[] for _ in self._specs]
         self._active_routes: list[_ActiveRoute | None] = [None for _ in self._specs]
         self._path_replan_counts: list[int] = [0 for _ in self._specs]
+        self._degraded_route_warnings: list[str] = []
+        self._degraded_warning_keys: set[tuple[str, str, float]] = set()
 
         # Trace recording buffers (frame 0 recorded at t = 0.0).
         self._timestamps_s: list[float] = []
@@ -324,6 +326,35 @@ class Simulation:
             role=spec.profile.role,
             planning_radius_m=spec.profile.planning_radius_m,
         )
+        if (
+            (not path.found or not path.waypoints_xyz)
+            and self._config.allow_tight_corridor_fallback
+            and spec.profile.planning_radius_m > 0.0
+        ):
+            fallback_radii: list[float] = []
+            if spec.profile.body_radius_m < spec.profile.planning_radius_m - 1e-6:
+                fallback_radii.append(spec.profile.body_radius_m)
+            fallback_radii.append(0.0)
+            for fallback_r in fallback_radii:
+                cand = self._scene.find_path(
+                    state.position,
+                    state.surface_id,
+                    target_xyz,
+                    target_surface,
+                    role=spec.profile.role,
+                    planning_radius_m=fallback_r,
+                )
+                if cand.found and cand.waypoints_xyz:
+                    path = cand
+                    warn_key = (spec.avatar_id, target_surface, round(fallback_r, 4))
+                    if warn_key not in self._degraded_warning_keys:
+                        self._degraded_warning_keys.add(warn_key)
+                        self._degraded_route_warnings.append(
+                            f"Avatar {spec.avatar_id!r} used tight-corridor fallback "
+                            f"(r={fallback_r:.2f}m < planning_radius_m={spec.profile.planning_radius_m:.2f}m) "
+                            f"toward {target_surface!r}"
+                        )
+                    break
         if not path.found or not path.waypoints_xyz:
             return _ActiveRoute(
                 goal_xyz=target_xyz,
@@ -554,4 +585,6 @@ class Simulation:
             vertical_tolerance_m=self._config.vertical_tolerance_m,
             stall_speed_threshold_mps=self._config.stall_speed_threshold_mps,
             stall_duration_s=self._config.stall_duration_s,
+            body_radii_m={spec.avatar_id: spec.profile.body_radius_m for spec in self._specs},
+            degraded_route_warnings=self._degraded_route_warnings,
         )

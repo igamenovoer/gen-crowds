@@ -62,6 +62,7 @@ struct NeighborInfo {
     double heading_rad{0.0};
     double distance_m{0.0};
     double body_radius_m{0.28};
+    double planning_radius_m{0.35};
 };
 
 }  // namespace gen_crowds::sim

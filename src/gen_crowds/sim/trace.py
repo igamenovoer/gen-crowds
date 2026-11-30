@@ -65,6 +65,9 @@ class Stage1Audit:
     closest_pair: ClosestPairRecord | None
     deadlock_warnings: tuple[str, ...]
     fingerprint: str
+    pairwise_overlap_duration_s: float = 0.0
+    wall_breach_duration_s: float = 0.0
+    degraded_route_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,12 +152,15 @@ def build_simulation_trace(
     vertical_tolerance_m: float,
     stall_speed_threshold_mps: float,
     stall_duration_s: float,
+    body_radii_m: Mapping[str, float] | None = None,
+    degraded_route_warnings: Sequence[str] = (),
 ) -> SimulationTrace:
     """Assemble an immutable SimulationTrace with Stage1Audit and SHA-256 fingerprint."""
     ts = np.asarray(timestamps_s, dtype=np.float64)
     ts.setflags(write=False)
 
     min_wall = math.inf
+    wall_breach_ticks = 0
     warnings: list[str] = []
     ordered_ids = list(avatar_traces.keys())
 
@@ -162,6 +168,9 @@ def build_simulation_trace(
         tr = avatar_traces[aid]
         if tr.wall_clearances_m.size > 0:
             min_wall = min(min_wall, float(np.min(tr.wall_clearances_m)))
+            if body_radii_m is not None and aid in body_radii_m:
+                r_body = float(body_radii_m[aid])
+                wall_breach_ticks += int(np.sum(tr.wall_clearances_m < (r_body - 1e-6)))
         # Detect stalls during active movement spans.
         moving_stall_time = 0.0
         for span in tr.behavior_spans:
@@ -190,12 +199,15 @@ def build_simulation_trace(
 
     closest_pair: ClosestPairRecord | None = None
     best_dist = math.inf
+    pairwise_overlap_ticks = 0
     if len(ordered_ids) >= 2 and ts.size > 0:
         for i in range(len(ordered_ids)):
-            tr_a = avatar_traces[ordered_ids[i]]
+            aid_a = ordered_ids[i]
+            tr_a = avatar_traces[aid_a]
             pos_a = tr_a.positions_xyz
             for j in range(i + 1, len(ordered_ids)):
-                tr_b = avatar_traces[ordered_ids[j]]
+                aid_b = ordered_ids[j]
+                tr_b = avatar_traces[aid_b]
                 pos_b = tr_b.positions_xyz
                 dz = np.abs(pos_a[:, 2] - pos_b[:, 2])
                 compatible = dz < vertical_tolerance_m
@@ -203,13 +215,16 @@ def build_simulation_trace(
                     continue
                 d_xy = np.hypot(pos_a[:, 0] - pos_b[:, 0], pos_a[:, 1] - pos_b[:, 1])
                 masked = np.where(compatible, d_xy, np.inf)
+                if body_radii_m is not None and aid_a in body_radii_m and aid_b in body_radii_m:
+                    r_sum = float(body_radii_m[aid_a]) + float(body_radii_m[aid_b])
+                    pairwise_overlap_ticks += int(np.sum(masked < (r_sum - 1e-6)))
                 idx = int(np.argmin(masked))
                 cand = float(masked[idx])
                 if cand < best_dist:
                     best_dist = cand
                     closest_pair = ClosestPairRecord(
-                        avatar_a=ordered_ids[i],
-                        avatar_b=ordered_ids[j],
+                        avatar_a=aid_a,
+                        avatar_b=aid_b,
                         distance_m=cand,
                         time_s=float(ts[idx]),
                     )
@@ -260,6 +275,9 @@ def build_simulation_trace(
         closest_pair=closest_pair,
         deadlock_warnings=tuple(warnings),
         fingerprint=f"sha256:{hasher.hexdigest()}",
+        pairwise_overlap_duration_s=float(pairwise_overlap_ticks * dt_s),
+        wall_breach_duration_s=float(wall_breach_ticks * dt_s),
+        degraded_route_warnings=tuple(degraded_route_warnings),
     )
     return SimulationTrace(
         seed=int(seed),

@@ -50,8 +50,19 @@ class CoreBindingTests(unittest.TestCase):
         self.assertAlmostEqual(next_state.speed_mps, 0.1, places=6)
         self.assertTrue(math.isinf(next_state.nearest_neighbor_dist_m))
 
-        with self.assertRaises(NotImplementedError):
-            _core.WorldStepper(world, [state], [params], _core.SteeringKind.POWERLAW)
+        state2 = _core.AgentState()
+        state2.id = "a2"
+        state2.position = (3.5, 5.0, 0.0)
+        state2.surface_id = "floor"
+        params2 = _core.AgentParams()
+        params2.planning_radius_m = 0.41
+        for kind in (_core.SteeringKind.POWERLAW, _core.SteeringKind.ORCA):
+            s = _core.WorldStepper(world, [state, state2], [params, params2], kind)
+            nbs = s.query_neighbors(0, 6.0)
+            self.assertEqual(len(nbs), 1)
+            self.assertAlmostEqual(nbs[0].planning_radius_m, 0.41, places=6)
+            s.step([cmd, _core.SteeringCommand()], 0.1)
+            self.assertGreater(s.states()[0].position[0], 2.0)
 
     def test_convex_surface_bottleneck_and_prep_bindings(self) -> None:
         ext = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]

@@ -405,14 +405,20 @@ void test_world_stepper_kinematics_and_vertical_sensing() {
     check(stepper.states()[0].speed_mps <= pa.max_speed_mps + 1e-9, "max speed respected");
     check(stepper.states()[0].position.y > 6.0, "avatar advanced toward target");
 
-    // Unimplemented steering backends must throw NotImplementedError
-    bool threw_powerlaw = false;
-    try {
-        WorldStepper bad(mesh, {a}, {pa}, SteeringKind::PowerLaw, 1.75);
-    } catch (const NotImplementedError&) {
-        threw_powerlaw = true;
+    // PowerLaw and Orca kernels construct cleanly and expose planning_radius_m in NeighborInfo
+    {
+        AgentState a_same = a;
+        AgentState b_same = a;
+        b_same.id = "b_same";
+        b_same.position = {5.5, 4.0, 0.0};
+        AgentParams pb = pa;
+        pb.planning_radius_m = 0.42;
+        WorldStepper pl_stepper(mesh, {a_same, b_same}, {pa, pb}, SteeringKind::PowerLaw, 1.75);
+        WorldStepper orca_stepper(mesh, {a_same, b_same}, {pa, pb}, SteeringKind::Orca, 1.75);
+        const auto nbs = pl_stepper.query_neighbors(0, 6.0);
+        check(nbs.size() == 1 && near(nbs[0].planning_radius_m, 0.42, 1e-9), "NeighborInfo carries planning_radius_m");
+        check(orca_stepper.steering_kind() == SteeringKind::Orca, "Orca stepper initialized");
     }
-    check(threw_powerlaw, "powerlaw throws NotImplementedError");
 }
 
 }  // namespace
@@ -724,11 +730,284 @@ void test_clearance_aware_pathfinding_and_funnel() {
     }
 }
 
+void test_best_effort_local_steering_and_boundary_sliding() {
+    using gen_crowds::math::Vec3;
+    using gen_crowds::nav::NavMesh;
+    using gen_crowds::nav::PortalData;
+    using gen_crowds::nav::PortalGeometryMode;
+    using gen_crowds::sim::AgentParams;
+    using gen_crowds::sim::AgentState;
+    using gen_crowds::sim::SteeringCommand;
+    using gen_crowds::sim::SteeringKind;
+    using gen_crowds::sim::WorldStepper;
+
+    auto arena = std::make_shared<NavMesh>();
+    arena->add_surface(
+        "floor",
+        {{0.0, 0.0, 0.0}, {24.0, 0.0, 0.0}, {24.0, 24.0, 0.0}, {0.0, 24.0, 0.0}},
+        {{0, 1, 2}, {0, 2, 3}}
+    );
+    arena->add_surface(
+        "upper",
+        {{0.0, 0.0, 3.0}, {24.0, 0.0, 3.0}, {24.0, 24.0, 3.0}, {0.0, 24.0, 3.0}},
+        {{0, 1, 2}, {0, 2, 3}}
+    );
+
+    const double dt = 1.0 / 30.0;
+    const std::array<SteeringKind, 2> kinds = {SteeringKind::PowerLaw, SteeringKind::Orca};
+
+    for (const SteeringKind kind : kinds) {
+        // 1. Head-on swap (exact collinear y = 12.0) + determinism check.
+        AgentParams pr;
+        pr.body_radius_m = 0.28;
+        pr.planning_radius_m = 0.35;
+        pr.max_speed_mps = 1.5;
+        pr.max_accel_mps2 = 1.4;
+        pr.max_decel_mps2 = 1.8;
+        pr.max_yaw_rate_rad_s = 2.8;
+
+        AgentState s0;
+        s0.id = "west";
+        s0.position = {4.0, 12.0, 0.0};
+        s0.heading_rad = 0.0;
+        s0.surface_id = "floor";
+
+        AgentState s1;
+        s1.id = "east";
+        s1.position = {16.0, 12.0, 0.0};
+        s1.heading_rad = 3.14159265358979323846;
+        s1.surface_id = "floor";
+
+        WorldStepper step_a(arena, {s0, s1}, {pr, pr}, kind, 1.75);
+        WorldStepper step_b(arena, {s0, s1}, {pr, pr}, kind, 1.75);
+
+        SteeringCommand c0;
+        c0.active_move = true;
+        c0.target_xyz = {16.0, 12.0, 0.0};
+        c0.preferred_speed_mps = 1.2;
+        c0.target_surface_id = "floor";
+
+        SteeringCommand c1;
+        c1.active_move = true;
+        c1.target_xyz = {4.0, 12.0, 0.0};
+        c1.preferred_speed_mps = 1.2;
+        c1.target_surface_id = "floor";
+
+        double min_pair = 1e9;
+        for (int t = 0; t < 480; ++t) {
+            step_a.step({c0, c1}, dt);
+            step_b.step({c0, c1}, dt);
+            const auto& st = step_a.states();
+            const double d = gen_crowds::math::distance_2d(st[0].position.xy(), st[1].position.xy());
+            min_pair = std::min(min_pair, d);
+            check(std::isfinite(st[0].position.x) && std::isfinite(st[1].position.x), "finite head-on pos");
+            check(st[0].speed_mps <= pr.max_speed_mps + 1e-6, "speed bound respected");
+        }
+        check(
+            gen_crowds::math::distance_2d(step_a.states()[0].position.xy(), {16.0, 12.0}) < 0.35 &&
+                gen_crowds::math::distance_2d(step_a.states()[1].position.xy(), {4.0, 12.0}) < 0.35,
+            "head-on pair reaches opposite goals"
+        );
+        check(min_pair >= 2.0 * pr.body_radius_m - 0.02, "head-on pair avoids body penetration");
+        check(
+            step_a.states()[0].position.x == step_b.states()[0].position.x &&
+                step_a.states()[0].position.y == step_b.states()[0].position.y,
+            "steering replay is bit-for-bit deterministic"
+        );
+
+        // 2. 4-way crossing at (12, 12) + 8-avatar circle swap.
+        {
+            std::vector<AgentState> circle_states;
+            std::vector<AgentParams> circle_params;
+            std::vector<SteeringCommand> circle_cmds;
+            constexpr int kN = 8;
+            constexpr double kRad = 6.5;
+            constexpr double kPi = 3.14159265358979323846;
+            for (int i = 0; i < kN; ++i) {
+                const double ang = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(kN);
+                AgentState st;
+                st.id = "c" + std::to_string(i);
+                st.position = {12.0 + kRad * std::cos(ang), 12.0 + kRad * std::sin(ang), 0.0};
+                st.heading_rad = gen_crowds::math::wrap_angle(ang + kPi);
+                st.surface_id = "floor";
+                circle_states.push_back(st);
+                circle_params.push_back(pr);
+
+                SteeringCommand cmd;
+                cmd.active_move = true;
+                cmd.target_xyz = {12.0 - kRad * std::cos(ang), 12.0 - kRad * std::sin(ang), 0.0};
+                cmd.preferred_speed_mps = 1.15;
+                cmd.target_surface_id = "floor";
+                circle_cmds.push_back(cmd);
+            }
+            WorldStepper circle_step(arena, circle_states, circle_params, kind, 1.75);
+            double circle_min_pair = 1e9;
+            for (int t = 0; t < 660; ++t) {
+                circle_step.step(circle_cmds, dt);
+                const auto& st = circle_step.states();
+                for (int i = 0; i < kN; ++i) {
+                    check(st[i].wall_clearance_m >= -1e-6, "circle avatar stays on walkable surface");
+                    for (int j = i + 1; j < kN; ++j) {
+                        circle_min_pair = std::min(
+                            circle_min_pair,
+                            gen_crowds::math::distance_2d(st[i].position.xy(), st[j].position.xy())
+                        );
+                    }
+                }
+            }
+            for (int i = 0; i < kN; ++i) {
+                const double gdist = gen_crowds::math::distance_2d(
+                    circle_step.states()[i].position.xy(), circle_cmds[i].target_xyz.xy()
+                );
+                check(gdist < 0.50, "circle-swap avatar reaches antipodal goal");
+            }
+            check(circle_min_pair >= 2.0 * pr.body_radius_m - 0.05, "circle-swap keeps clear body separation");
+        }
+
+        // 3. Vertically separated levels do not deflect each other.
+        {
+            AgentState low = s0;
+            low.id = "low";
+            AgentState high = s1;
+            high.id = "high";
+            high.position.z = 3.0;
+            high.surface_id = "upper";
+            SteeringCommand cl = c0;
+            SteeringCommand ch = c1;
+            ch.target_xyz.z = 3.0;
+            ch.target_surface_id = "upper";
+            WorldStepper vert_step(arena, {low, high}, {pr, pr}, kind, 1.75);
+            for (int t = 0; t < 240; ++t) {
+                vert_step.step({cl, ch}, dt);
+                check(std::abs(vert_step.states()[0].position.y - 12.0) < 1e-4, "low agent undeflected by upper");
+                check(std::abs(vert_step.states()[1].position.y - 12.0) < 1e-4, "high agent undeflected by lower");
+            }
+        }
+
+        // 4. Over-constrained cramped hallway & crowded spot: best-effort degrades cleanly with boundary sliding.
+        {
+            auto tight = std::make_shared<NavMesh>();
+            tight->add_surface(
+                "hall",
+                {{0.0, 0.0, 0.0}, {10.0, 0.0, 0.0}, {10.0, 0.85, 0.0}, {0.0, 0.85, 0.0}},
+                {{0, 1, 2}, {0, 2, 3}}
+            );
+            AgentState h0;
+            h0.id = "h0";
+            h0.position = {1.5, 0.425, 0.0};
+            h0.heading_rad = 0.0;
+            h0.surface_id = "hall";
+
+            AgentState h1;
+            h1.id = "h1";
+            h1.position = {8.5, 0.425, 0.0};
+            h1.heading_rad = 3.14159265358979323846;
+            h1.surface_id = "hall";
+
+            // Also test trying to steer directly into the north boundary wall to exercise boundary sliding.
+            SteeringCommand hc0;
+            hc0.active_move = true;
+            hc0.target_xyz = {8.5, 5.0, 0.0};
+            hc0.preferred_speed_mps = 1.2;
+            hc0.target_surface_id = "hall";
+
+            SteeringCommand hc1;
+            hc1.active_move = true;
+            hc1.target_xyz = {1.5, 0.425, 0.0};
+            hc1.preferred_speed_mps = 1.2;
+            hc1.target_surface_id = "hall";
+
+            WorldStepper tight_step(tight, {h0, h1}, {pr, pr}, kind, 1.75);
+            for (int t = 0; t < 240; ++t) {
+                tight_step.step({hc0, hc1}, dt);
+                for (const auto& st : tight_step.states()) {
+                    check(
+                        std::isfinite(st.position.x) && std::isfinite(st.position.y) &&
+                            std::isfinite(st.velocity.x) && std::isfinite(st.velocity.y),
+                        "cramped steering stays finite"
+                    );
+                    check(st.wall_clearance_m >= -1e-4, "boundary sliding keeps cramped avatar on mesh");
+                }
+            }
+        }
+
+        // 5. OffMeshLink and OnMeshSeam portals stay unimpeded by boundary sliding.
+        {
+            auto bridge_mesh = std::make_shared<NavMesh>();
+            bridge_mesh->add_surface(
+                "s_a",
+                {{0.0, 0.0, 0.0}, {4.0, 0.0, 0.0}, {4.0, 4.0, 0.0}, {0.0, 4.0, 0.0}},
+                {{0, 1, 2}, {0, 2, 3}}
+            );
+            bridge_mesh->add_surface(
+                "s_b",
+                {{6.0, 0.0, 1.0}, {10.0, 0.0, 1.0}, {10.0, 4.0, 1.0}, {6.0, 4.0, 1.0}},
+                {{0, 1, 2}, {0, 2, 3}}
+            );
+            bridge_mesh->add_surface(
+                "s_c",
+                {{10.0, 0.0, 1.0}, {14.0, 0.0, 1.0}, {14.0, 4.0, 1.0}, {10.0, 4.0, 1.0}},
+                {{0, 1, 2}, {0, 2, 3}}
+            );
+            PortalData off_p;
+            off_p.id = "bridge";
+            off_p.geometry_mode = PortalGeometryMode::OffMeshLink;
+            off_p.from_surface_id = "s_a";
+            off_p.to_surface_id = "s_b";
+            off_p.from_point = {4.0, 2.0, 0.0};
+            off_p.to_point = {6.0, 2.0, 1.0};
+            off_p.width_m = 1.6;
+            bridge_mesh->add_portal(off_p);
+
+            PortalData seam_p;
+            seam_p.id = "seam";
+            seam_p.geometry_mode = PortalGeometryMode::OnMeshSeam;
+            seam_p.from_surface_id = "s_b";
+            seam_p.to_surface_id = "s_c";
+            seam_p.from_point = {10.0, 2.0, 1.0};
+            seam_p.to_point = {10.0, 2.0, 1.0};
+            seam_p.width_m = 2.0;
+            bridge_mesh->add_portal(seam_p);
+
+            AgentState p_agent;
+            p_agent.id = "walker";
+            p_agent.position = {3.8, 2.0, 0.0};
+            p_agent.heading_rad = 0.0;
+            p_agent.surface_id = "s_a";
+
+            WorldStepper p_step(bridge_mesh, {p_agent}, {pr}, kind, 1.75);
+            SteeringCommand cmd;
+            cmd.active_move = true;
+            cmd.preferred_speed_mps = 1.2;
+            for (int t = 0; t < 300; ++t) {
+                const auto& cur = p_step.states()[0];
+                if (cur.surface_id == "s_a") {
+                    cmd.target_xyz = {6.0, 2.0, 1.0};
+                    cmd.target_surface_id = "s_b";
+                    cmd.active_portal_id = "bridge";
+                } else if (cur.surface_id == "s_b") {
+                    cmd.target_xyz = {12.0, 2.0, 1.0};
+                    cmd.target_surface_id = "s_c";
+                    cmd.active_portal_id = "seam";
+                } else {
+                    cmd.target_xyz = {12.0, 2.0, 1.0};
+                    cmd.target_surface_id = "s_c";
+                    cmd.active_portal_id = "";
+                }
+                p_step.step({cmd}, dt);
+            }
+            check(p_step.states()[0].surface_id == "s_c", "crossed OffMeshLink and OnMeshSeam cleanly");
+            check(near(p_step.states()[0].position.z, 1.0, 1e-3), "portal destination Z grounded");
+        }
+    }
+}
+
 int main() {
     test_nav_mesh_and_clearance();
     test_convex_nav_surface_bvh_clearances_and_constraints();
     test_prep_bakers_and_bottlenecks();
     test_clearance_aware_pathfinding_and_funnel();
     test_world_stepper_kinematics_and_vertical_sensing();
+    test_best_effort_local_steering_and_boundary_sliding();
     return 0;
 }

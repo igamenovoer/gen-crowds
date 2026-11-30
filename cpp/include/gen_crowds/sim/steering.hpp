@@ -23,7 +23,8 @@ public:
         const AgentParams& params,
         const SteeringCommand& command,
         const std::vector<NeighborInfo>& neighbors,
-        const nav::NavMesh& nav_mesh
+        const nav::NavMesh& nav_mesh,
+        double dt_s = 1.0 / 30.0
     ) const = 0;
 };
 
@@ -34,7 +35,32 @@ public:
         const AgentParams& params,
         const SteeringCommand& command,
         const std::vector<NeighborInfo>& neighbors,
-        const nav::NavMesh& nav_mesh
+        const nav::NavMesh& nav_mesh,
+        double dt_s = 1.0 / 30.0
+    ) const override;
+};
+
+class PowerLawSteeringKernel final : public SteeringKernel {
+public:
+    DesiredVelocity compute(
+        const AgentState& state,
+        const AgentParams& params,
+        const SteeringCommand& command,
+        const std::vector<NeighborInfo>& neighbors,
+        const nav::NavMesh& nav_mesh,
+        double dt_s = 1.0 / 30.0
+    ) const override;
+};
+
+class OrcaSteeringKernel final : public SteeringKernel {
+public:
+    DesiredVelocity compute(
+        const AgentState& state,
+        const AgentParams& params,
+        const SteeringCommand& command,
+        const std::vector<NeighborInfo>& neighbors,
+        const nav::NavMesh& nav_mesh,
+        double dt_s = 1.0 / 30.0
     ) const override;
 };
 

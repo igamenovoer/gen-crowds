@@ -54,13 +54,17 @@ class MindsAndConfigTests(unittest.TestCase):
                 ],
             )
 
-    def test_unimplemented_steering_backends_raise_not_implemented(self) -> None:
+    def test_explicit_steering_backend_selection_and_invalid_rejection(self) -> None:
         scene = self._flat_scene()
         avatar = gc.AvatarSpec("a1", (2.0, 2.0, 0.0))
-        for backend in ("powerlaw", "orca"):
+        for backend in ("stub", "powerlaw", "orca"):
             with self.subTest(backend=backend):
-                with self.assertRaises(NotImplementedError):
-                    gc.Simulation(scene, [avatar], config=gc.SimConfig(steering=backend))
+                sim = gc.Simulation(scene, [avatar], config=gc.SimConfig(steering=backend))
+                trace = sim.run(0.2)
+                self.assertEqual(len(trace.timestamps_s), 7)
+
+        with self.assertRaises(ValueError):
+            gc.SimConfig(steering="unimplemented_backend")  # type: ignore[arg-type]
 
     def test_tactical_mind_cadence_and_vertical_neighbor_exclusion(self) -> None:
         scene = self._flat_scene()

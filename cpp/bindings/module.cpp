@@ -793,7 +793,8 @@ NB_MODULE(_core, m) {
         .def_prop_ro("velocity", [](const NeighborInfo& n) { return vec3_to_tuple(n.velocity); })
         .def_ro("heading_rad", &NeighborInfo::heading_rad)
         .def_ro("distance_m", &NeighborInfo::distance_m)
-        .def_ro("body_radius_m", &NeighborInfo::body_radius_m);
+        .def_ro("body_radius_m", &NeighborInfo::body_radius_m)
+        .def_ro("planning_radius_m", &NeighborInfo::planning_radius_m);
 
     nb::class_<WorldStepper>(m, "WorldStepper")
         .def(

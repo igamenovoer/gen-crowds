@@ -230,6 +230,7 @@ class SimConfig:
     goal_tolerance_m: float = 0.25
     stall_speed_threshold_mps: float = 0.05
     stall_duration_s: float = 3.0
+    allow_tight_corridor_fallback: bool = True
 
     def __post_init__(self) -> None:
         _check_positive(self.dt_s, "dt_s")
@@ -242,6 +243,8 @@ class SimConfig:
         _check_positive(self.goal_tolerance_m, "goal_tolerance_m")
         _check_nonnegative(self.stall_speed_threshold_mps, "stall_speed_threshold_mps")
         _check_positive(self.stall_duration_s, "stall_duration_s")
+        if not isinstance(self.allow_tight_corridor_fallback, bool):
+            raise ValueError("allow_tight_corridor_fallback must be a bool")
 
 
 @dataclass(frozen=True, slots=True)

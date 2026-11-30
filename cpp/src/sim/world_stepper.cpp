@@ -90,7 +90,7 @@ void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_
             states_, params_, i, param.sensing_radius_m, vertical_tolerance_m_
         );
         const DesiredVelocity desired = steering_->compute(
-            current, param, cmd, neighbors, *nav_mesh_
+            current, param, cmd, neighbors, *nav_mesh_, dt_s
         );
 
         const double prev_z = current.position.z;
@@ -127,9 +127,13 @@ void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_
                 const bool forward = (current.surface_id == portal.from_surface_id);
                 const std::string& dest_surface =
                     forward ? portal.to_surface_id : portal.from_surface_id;
-                if (nav::locate_surface(*nav_mesh_, next.position, dest_surface).on_surface) {
+                const auto dest_loc =
+                    nav::locate_surface(*nav_mesh_, next.position, dest_surface);
+                if (dest_loc.on_surface) {
                     next.surface_id = dest_surface;
+                    next.position.z = dest_loc.elevation_z;
                     next.active_portal_id.clear();
+                    portal_elevated = true;
                 }
             }
         }
@@ -149,6 +153,42 @@ void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_
                 const auto loc = nav::locate_surface(*nav_mesh_, next.position, next.surface_id);
                 if (loc.on_surface) {
                     next.position.z = loc.elevation_z;
+                } else if (steering_kind_ != SteeringKind::Stub && !next.surface_id.empty()) {
+                    // Best-effort surface-validity boundary sliding (wall_clearance >= 0.0 m only;
+                    // no hard body-radius or pairwise positional snap).
+                    const auto clr = nav::query_clearance(*nav_mesh_, next.position, next.surface_id);
+                    const math::Vec2 n_in = clr.outward_normal_xy * -1.0;
+                    const math::Vec2 tang{-n_in.y, n_in.x};
+                    const math::Vec2 step_xy = next.position.xy() - current.position.xy();
+
+                    const math::Vec2 cand_slide =
+                        current.position.xy() + tang * math::dot(step_xy, tang);
+                    const math::Vec2 cand_clamp_1 = clr.nearest_boundary_xy + n_in * 1e-3;
+                    const math::Vec2 cand_clamp_2 = clr.nearest_boundary_xy + n_in * 5e-3;
+
+                    bool slid = false;
+                    for (const math::Vec2& cand_xy : {cand_slide, cand_clamp_1, cand_clamp_2}) {
+                        const auto cloc = nav::locate_surface(
+                            *nav_mesh_, {cand_xy.x, cand_xy.y, current.position.z}, next.surface_id
+                        );
+                        if (cloc.on_surface) {
+                            next.position = {cand_xy.x, cand_xy.y, cloc.elevation_z};
+                            slid = true;
+                            break;
+                        }
+                    }
+                    if (!slid) {
+                        const auto cur_loc =
+                            nav::locate_surface(*nav_mesh_, current.position, next.surface_id);
+                        if (cur_loc.on_surface) {
+                            next.position = {
+                                current.position.x, current.position.y, cur_loc.elevation_z
+                            };
+                        }
+                    }
+                    next.velocity.x = (next.position.x - current.position.x) / dt_s;
+                    next.velocity.y = (next.position.y - current.position.y) / dt_s;
+                    next.speed_mps = math::norm(next.velocity.xy());
                 }
             }
         }

@@ -73,6 +73,7 @@ std::vector<NeighborInfo> SpatialHash::query_neighbors(
                         other.heading_rad,
                         std::sqrt(d2),
                         params[other_idx].body_radius_m,
+                        params[other_idx].planning_radius_m,
                     });
                 }
             }
