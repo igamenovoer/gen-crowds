@@ -1,0 +1,110 @@
+# Stage 2 Motion-Act Compiler & Stage 3 Model-Blind Motion Synthesis
+
+Stage 2 (`gen_crowds.compile`) and Stage 3 (`gen_crowds.motion`) bridge raw Stage 1 `SimulationTrace` trajectories to articulated 3D skeleton animations (`AnimatedCrowd`) through a strictly model-blind, CPU-only, right-handed Z-up contract. External neural motion services (such as multi-GPU diffusion backends) plug in cleanly behind `MotionGenerator` without coupling `gen-crowds` core to any specific model architecture, text prompt template, or skeleton forward-kinematics library.
+
+## Quickstart (Stage 1 -> Stage 2 -> Stage 3 on CPU)
+
+```python
+import gen_crowds as gc
+
+scene = (
+    gc.NavSceneBuilder()
+    .add_box_surface("plaza", 0.0, 0.0, 18.0, 10.0, z=0.0)
+    .add_place("west_kiosk", (3.0, 5.0, 0.0), radius_m=0.6, capacity=2, gaze_target_xyz=(1.0, 5.0, 1.6))
+    .add_place("east_stage", (15.0, 5.0, 0.0), radius_m=0.6, capacity=1, gaze_target_xyz=(17.0, 5.0, 1.6))
+    .build()
+)
+
+avatars = [
+    gc.AvatarSpec(
+        avatar_id="guest-01",
+        start_xyz=(3.0, 3.5, 0.0),
+        profile=gc.AvatarProfile(role="visitor"),
+        mind=gc.GoalQueueMind([gc.GoToPlace("east_stage", dwell_s=3.5), gc.GoToPlace("west_kiosk", dwell_s=2.0)]),
+    ),
+    gc.AvatarSpec(
+        avatar_id="guest-02",
+        start_xyz=(14.5, 6.5, 0.0),
+        profile=gc.AvatarProfile(role="visitor"),
+        mind=gc.GoalQueueMind([gc.GoToPlace("west_kiosk", dwell_s=3.0), gc.GoToPlace("east_stage", dwell_s=2.0)]),
+    ),
+]
+
+sim = gc.Simulation(scene, avatars, seed=42, config=gc.SimConfig(dt_s=1.0 / 30.0, steering="powerlaw"))
+trace = sim.run(duration_s=16.0)
+
+generator = gc.KinematicPreviewGenerator(max_window_duration_s=10.0, overlap_duration_s=0.5)
+episode = gc.compile_crowd_episode(
+    scene,
+    trace,
+    capabilities=generator.capabilities(),
+    avatar_profiles={a.avatar_id: a.profile for a in avatars},
+)
+crowd = gc.synthesize_crowd_motion(episode, generator, seed=42, max_workers=1)
+
+# Targeted single-window retake affecting only guest-01 window 1.
+retaken = gc.synthesize_window_retake(
+    crowd,
+    episode,
+    generator,
+    avatar_id="guest-01",
+    window_index=1,
+    tightness_override="strict",
+)
+print(
+    episode.audit.raw_span_count,
+    episode.audit.compiled_act_count,
+    episode.audit.fairing_rollbacks,
+    crowd.fingerprint,
+    retaken.fingerprint,
+)
+```
+
+## Stage 2 Motion-Act Compiler (`gen_crowds.compile`)
+
+`compile_crowd_episode(scene, trace, *, capabilities=None, config=None, avatar_profiles=None) -> CrowdEpisode` performs four deterministic offline passes using full-episode hindsight:
+
+- **Hindsight `MotionAct` coalescing (`coalesce_behavior_spans`):** Merges consecutive spans sharing identical semantic keys whose `gaze_target_xyz` differs by at most `CompilerConfig.gaze_merge_tolerance_m` (`0.20 m` default) into a single duration-weighted gaze target, and absorbs sub-`min_act_duration_s` non-urgent gait flickers into neighboring acts. Safety-critical `"yield"`, `"queue"`, and cross-surface `portal_id` spans remain protected and never silently disappear.
+- **Clearance-verified kinematic fairing (`fair_crowd_trajectories`):** Anchors low-speed stationary dwells cleanly while rotating headings toward active gaze targets, isolates off-mesh `Portal` bridge trajectories untouched, smooths free-locomotion segments via chord-residual zero-phase Gaussian fairing with in-place acceleration/deceleration relaxation and slew-rate-clamped yaw headings, grounds moved points onto `NavScene.locate_surface`, and verifies both exact BVH wall/segment clearance and all-pairs avatar separation—attenuating or rolling back locally via binary backoff (`Stage2Audit.fairing_rollbacks`) whenever fairing would degrade clearance below the Stage 1 floor.
+- **Risk-adaptive neutral constraint scheduling (`build_avatar_constraints`):** Classifies every frame into `"loose"`, `"moderate"`, or `"strict"` with a finite non-negative `drift_budget_m` derived from local wall slack, nearest-neighbor slack, bottleneck/portal proximity, dwell anchors, and turn rate, sampling `ConstraintSample` records sparsely in open areas (`1.20 s` default) and densely with heading locks (`0.25 s`, `constrain_heading=True`) through narrow corridors and landmark dwells.
+- **Seam-aware window segmentation (`segment_avatar_windows`):** Partitions each avatar timeline into `MotionWindow` records never exceeding `capabilities.max_window_duration_s`, preferring low-velocity stationary holds (`seam_kind="stationary_hold"`) and falling back to low-curvature locomotion overlaps (`seam_kind="overlap_walk"` with `overlap_s=capabilities.overlap_duration_s`) when continuous walks exceed the backend window limit.
+- **Editorial audit & schema-v1 JSON persistence (`Stage2Audit`, `save_crowd_episode`, `load_crowd_episode`):** Summarizes pre- vs. post-compilation clearance, yaw-rate/acceleration reductions, rollback counts, and seam counts, and persists canonical schema-v1 JSON with `1e-9` float normalization and embedded SHA-256 verification.
+
+## Stage 3 Model-Blind Contract & Orchestrator (`gen_crowds.motion`)
+
+Stage 3 cleanly separates crowd orchestration from any underlying neural motion model or skeleton rig:
+
+- **Pure-data capabilities (`MotionBackendCapabilities`):** Declares window duration bounds, `min_act_duration_s`, `output_fps`, supported neutral constraints (`"root_2d_waypoints"`, `"root_3d_waypoints"`, `"root_heading"`, `"fullbody_keyframe"`, `"structured_acts"`), `continuation_mode` (`"none"`, `"overlap_blend"`, `"seed_keyframe"`), `overlap_duration_s`, `expected_drift_margin_m`, kinematic limits, and `max_concurrency`.
+- **Topology-agnostic neutral tracks (`SkeletonTrack`, `SkeletonSemantics`, `PoseSnapshot`, `MotionWindowRequest`, `AnimatedCrowd`):** Every core track requires right-handed Z-up `joint_world_positions_xyz` `(T, J, 3)`, `root_positions_xyz` `(T, 3)`, `root_headings_rad` `(T,)`, acyclic `parent_indices`, and valid `SkeletonSemantics` landmark/capsule indices, while carrying optional `local_joint_rotations` (`"axis_angle"`, `"quat_wxyz"`, `"rotmat"`), `rest_offsets_xyz`, opaque `artifact_refs`, and JSON-safe `backend_metadata` for lossless downstream rendering.
+- **Deterministic orchestration & stitching (`synthesize_crowd_motion`, `stitch_window_tracks`):** Derives deterministic cross-platform 31-bit per-`(avatar_id, window_index, retake_index)` seeds via SHA-256 (`derive_window_seed`), dispatches independent work up to `min(max_workers or caps.max_concurrency, caps.max_concurrency)` via bounded thread pools, enforces sequential per-avatar tail `PoseSnapshot` handoff under `"seed_keyframe"` while running distinct avatars concurrently, and blends overlapping windows with C1 cosine weights on world joints, roots, shortest-arc yaw headings, and shortest-arc quaternion SLERP (`"quat_wxyz"` / `"axis_angle"`). Output `AnimatedCrowd.fingerprint` is bit-for-bit identical across worker counts.
+- **Isolated single-window retakes (`synthesize_window_retake`):** Regenerates only the targeted `(avatar_id, window_index)` (plus dependent trailing windows of that avatar under `"seed_keyframe"`), leaving all other `N - 1` avatars byte-for-byte untouched and supporting optional `tightness_override="strict"` for Stage 5 recovery loops.
+- **Zero-GPU preview backend (`KinematicPreviewGenerator`):** Ships a CPU-only NumPy `MotionGenerator` producing a 15-joint articulated Z-up humanoid with speed-coupled gait stride, counter-swinging arms, grounded stance feet, gaze-aligned head yaw, calm dwell postures, and optional `synthetic_drift_m` for CI and visualization.
+
+## Implementing an External Motion Service Adapter
+
+Host applications integrate remote or local neural motion services outside `gen-crowds` by implementing the `MotionGenerator` protocol:
+
+```text
+  CrowdEpisode (Z-up neutral acts + constraints + windows)
+                         |
+                         v  gen_crowds.synthesize_crowd_motion(...)
+             MotionWindowRequest (Z-up metres, seed, initial_pose)
+                         |
+                         v  External Adapter (outside gen-crowds)
+           - Map MotionAct tags -> model prompt / conditioning tokens
+           - Convert Z-up ConstraintSample -> backend frame (e.g. Y-up root2d)
+           - Convert initial_pose -> backend keyframe seed (if seed_keyframe)
+           - Call GPU service (up to capabilities.max_concurrency workers)
+           - Run rig FK / extract world joints -> right-handed Z-up metres
+                         |
+                         v  SkeletonTrack (world joints + optional native rotations/refs)
+             stitch_window_tracks() -> AnimatedCrowd (verified SHA-256)
+```
+
+Because `gen-crowds` validates `SkeletonTrack` shapes, finiteness, hierarchy acyclicity, and `SkeletonSemantics` indices at the contract boundary, any 15-joint, 24-joint, 77-joint, or custom rig plugs in identically without modifying `gen-crowds` core.
+
+## Operating Limits & Downstream Scope
+
+- **Local fairing vs. global optimization:** Stage 2 fairing prioritizes exact BVH clearance preservation and fast deterministic CPU runtime (`O(T)`) using chord-residual Gaussian fairing plus local binary-backoff rollback rather than a global nonlinear QP solver; in very tight corridors, local rollbacks intentionally retain Stage 1's safe geometry and report the count in `Stage2Audit.fairing_rollbacks`.
+- **Rotation blending on `"rotmat"`:** C1 SLERP blending supports `"quat_wxyz"` and `"axis_angle"` natively; `"rotmat"` tracks fall back cleanly to a midpoint boundary switch with a warning recorded on `WindowProvenance.warnings`.
+- **Upcoming Stage 4 & Stage 5:** Stage 3 delivers stitched neutral `AnimatedCrowd` tracks and `synthesize_window_retake`; 3D foot/pelvis terrain contact adaptation (Stage 4) and joint 3D body-capsule crowd auditing with automated retake loops (Stage 5) build directly on `SkeletonTrack.joint_world_positions_xyz`, `SkeletonSemantics`, and `synthesize_window_retake`.

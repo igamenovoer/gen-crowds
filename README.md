@@ -91,7 +91,7 @@ Version `0.1` keeps every core abstraction general for 3D scenes while implement
 
 ## Local setup
 
-The setup guide covers the locked Pixi install, C++ extension build, and Python/C++ test commands. [Getting started](docs/README.md) · [Canonical NavScene & Prep](docs/canonical-navscene.md) · [Stage 1 simulator API](docs/stage1-simulator.md)
+The setup guide covers the locked Pixi install, C++ extension build, and Python/C++ test commands. [Getting started](docs/README.md) · [Canonical NavScene & Prep](docs/canonical-navscene.md) · [Stage 1 simulator API](docs/stage1-simulator.md) · [Stage 2 & Stage 3 motion pipeline](docs/stage2-stage3-motion.md)
 
 ## Repository layout
 

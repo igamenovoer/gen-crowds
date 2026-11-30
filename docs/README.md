@@ -25,7 +25,7 @@ pixi run --locked test-cpp
 pixi run --locked test-python
 ```
 
-The current suites verify the C++20 core library build, the compiled `nanobind` Python binding (`gen_crowds._core`), canonical `NavScene` validation and JSON v1 round-trips, `gen_crowds.prep` bakers and bottleneck detection, stateful minds, deterministic stub simulation traces, package import, and installed distribution metadata. [Canonical NavScene & Prep](canonical-navscene.md) · [Stage 1 simulator API](stage1-simulator.md) · [Test layout](../tests/README.md)
+The current suites verify the C++20 core library build, the compiled `nanobind` Python binding (`gen_crowds._core`), canonical `NavScene` validation and JSON v1 round-trips, `gen_crowds.prep` bakers and bottleneck detection, stateful minds, deterministic Stage 1 simulation traces, Stage 2 Motion-Act compilation, Stage 3 model-blind synthesis contracts/orchestration/preview, package import, and installed distribution metadata. [Canonical NavScene & Prep](canonical-navscene.md) · [Stage 1 simulator API](stage1-simulator.md) · [Stage 2 & Stage 3 motion pipeline](stage2-stage3-motion.md) · [Test layout](../tests/README.md)
 
 ## First-version scope
 
