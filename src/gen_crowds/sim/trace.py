@@ -28,6 +28,7 @@ class BehaviorSpan:
     gaze_target_xyz: tuple[float, float, float] | None = None
     interaction_peer_id: str | None = None
     portal_id: str | None = None
+    bottleneck_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,7 @@ def compress_behavior_spans(
             d.gaze_target_xyz,
             d.interaction_peer_id,
             d.portal_id,
+            d.bottleneck_id,
         )
 
     spans: list[BehaviorSpan] = []
@@ -121,6 +123,7 @@ def compress_behavior_spans(
                     gaze_target_xyz=d0.gaze_target_xyz,
                     interaction_peer_id=d0.interaction_peer_id,
                     portal_id=d0.portal_id,
+                    bottleneck_id=d0.bottleneck_id,
                 )
             )
             start_idx = i
@@ -138,6 +141,7 @@ def compress_behavior_spans(
             gaze_target_xyz=d_last.gaze_target_xyz,
             interaction_peer_id=d_last.interaction_peer_id,
             portal_id=d_last.portal_id,
+            bottleneck_id=d_last.bottleneck_id,
         )
     )
     return tuple(spans)
@@ -154,6 +158,7 @@ def build_simulation_trace(
     stall_duration_s: float,
     body_radii_m: Mapping[str, float] | None = None,
     degraded_route_warnings: Sequence[str] = (),
+    extra_deadlock_warnings: Sequence[str] = (),
 ) -> SimulationTrace:
     """Assemble an immutable SimulationTrace with Stage1Audit and SHA-256 fingerprint."""
     ts = np.asarray(timestamps_s, dtype=np.float64)
@@ -161,7 +166,7 @@ def build_simulation_trace(
 
     min_wall = math.inf
     wall_breach_ticks = 0
-    warnings: list[str] = []
+    warnings: list[str] = list(extra_deadlock_warnings)
     ordered_ids = list(avatar_traces.keys())
 
     for aid in ordered_ids:
@@ -262,6 +267,7 @@ def build_simulation_trace(
                 "gaze": list(s.gaze_target_xyz) if s.gaze_target_xyz is not None else None,
                 "peer": s.interaction_peer_id,
                 "portal": s.portal_id,
+                "bottleneck": s.bottleneck_id,
             }
             for s in tr.behavior_spans
         ]

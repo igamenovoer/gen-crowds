@@ -86,3 +86,119 @@ class MindsAndConfigTests(unittest.TestCase):
         self.assertTrue(all(ids == () for ids in mind_ground.observed_neighbor_ids))
         self.assertTrue(all(ids == () for ids in mind_balcony.observed_neighbor_ids))
         self.assertIsNone(trace.audit.closest_pair)
+
+    def test_persona_hysteresis_and_distinct_bottleneck_span_hashing(self) -> None:
+        import numpy as np
+        from gen_crowds.sim.trace import build_simulation_trace, compress_behavior_spans
+
+        # Persona defaults, sampling determinism, and validation
+        p_default = gc.Persona()
+        self.assertEqual(p_default.pace_scale, 1.0)
+        self.assertEqual(p_default.dwell_scale, 1.0)
+        self.assertEqual(p_default.patience_s, 6.0)
+        self.assertEqual(dict(p_default.place_affinities), {})
+
+        p1 = gc.Persona.sample(np.random.default_rng(7), place_ids=("b", "a"))
+        p2 = gc.Persona.sample(np.random.default_rng(7), place_ids=("a", "b"))
+        self.assertEqual(p1, p2)
+        self.assertEqual(tuple(p1.place_affinities.keys()), ("a", "b"))
+
+        with self.assertRaises(ValueError):
+            gc.Persona(pace_scale=0.0)
+        with self.assertRaises(ValueError):
+            gc.Persona(dwell_scale=-1.0)
+        with self.assertRaises(ValueError):
+            gc.Persona(patience_s=-0.5)
+        with self.assertRaises(ValueError):
+            gc.Persona(place_affinities={"a": float("nan")})
+        with self.assertRaises(ValueError):
+            gc.AvatarProfile(persona="invalid")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            gc.SimConfig(min_state_dwell_s=-0.1)
+
+        cfg = gc.SimConfig()
+        self.assertEqual(cfg.min_state_dwell_s, 1.5)
+        prof = gc.AvatarProfile(persona=p1)
+        self.assertEqual(prof.persona, p1)
+
+        # Distinct portal_id vs bottleneck_id on MindDecision, BehaviorSpan, and trace fingerprint
+        ts = [0.0, 0.5, 1.0]
+        d_bn = [
+            gc.MindDecision(mode="yield", action_tag="yield_passage", bottleneck_id="bn-1"),
+            gc.MindDecision(mode="yield", action_tag="yield_passage", bottleneck_id="bn-1"),
+            gc.MindDecision(mode="move", action_tag="move_walk"),
+        ]
+        d_pt = [
+            gc.MindDecision(mode="yield", action_tag="yield_passage", portal_id="pt-1"),
+            gc.MindDecision(mode="yield", action_tag="yield_passage", portal_id="pt-1"),
+            gc.MindDecision(mode="move", action_tag="move_walk"),
+        ]
+        spans_bn = compress_behavior_spans(ts, d_bn)
+        spans_pt = compress_behavior_spans(ts, d_pt)
+        self.assertEqual(spans_bn[0].bottleneck_id, "bn-1")
+        self.assertIsNone(spans_bn[0].portal_id)
+        self.assertEqual(spans_pt[0].portal_id, "pt-1")
+        self.assertIsNone(spans_pt[0].bottleneck_id)
+
+        zeros3 = np.zeros((3, 3), dtype=np.float64)
+        zeros1 = np.zeros(3, dtype=np.float64)
+        tr_bn = gc.AvatarTrace("a", zeros3, zeros3, zeros1, zeros1, ("s",) * 3, (None,) * 3, zeros1, zeros1, spans_bn)
+        tr_pt = gc.AvatarTrace("a", zeros3, zeros3, zeros1, zeros1, ("s",) * 3, (None,) * 3, zeros1, zeros1, spans_pt)
+        sim_bn = build_simulation_trace(seed=1, dt_s=0.5, timestamps_s=ts, avatar_traces={"a": tr_bn}, vertical_tolerance_m=1.75, stall_speed_threshold_mps=0.05, stall_duration_s=3.0)
+        sim_pt = build_simulation_trace(seed=1, dt_s=0.5, timestamps_s=ts, avatar_traces={"a": tr_pt}, vertical_tolerance_m=1.75, stall_speed_threshold_mps=0.05, stall_duration_s=3.0)
+        self.assertNotEqual(sim_bn.audit.fingerprint, sim_pt.audit.fingerprint)
+
+    def test_observation_exposes_bottlenecks_peers_persona_and_place_affordances(self) -> None:
+        captured: list[gc.Observation] = []
+
+        class CaptureMind:
+            def decide(self, obs: gc.Observation, state: gc.MindState) -> gc.MindDecision:
+                del state
+                captured.append(obs)
+                return gc.MindDecision(mode="hold", gait="stand", action_tag="stand_idle")
+
+        scene = (
+            gc.NavSceneBuilder()
+            .add_box_surface("room", 0.0, 0.0, 10.0, 10.0, z=0.0)
+            .add_bottleneck(
+                "door_bn",
+                surface_id="room",
+                cross_section_xyz=((5.0, 4.4, 0.0), (5.0, 5.6, 0.0)),
+                width_m=1.2,
+                lane_capacity=1,
+            )
+            .add_place(
+                "counter",
+                (8.0, 5.0, 0.0),
+                radius_m=0.6,
+                capacity=2,
+                gaze_target_xyz=(9.5, 5.0, 1.2),
+                dwell_range_s=(2.0, 4.0),
+                action_tags=("browse_counter",),
+            )
+            .build()
+        )
+        persona = gc.Persona(pace_scale=1.1, dwell_scale=0.8, patience_s=4.5)
+        sim = gc.Simulation(
+            scene,
+            [
+                gc.AvatarSpec("a1", (2.0, 5.0, 0.0), profile=gc.AvatarProfile(persona=persona), mind=CaptureMind()),
+                gc.AvatarSpec("a2", (8.0, 5.0, 0.0), mind=gc.GoalQueueMind(())),
+            ],
+            config=gc.SimConfig(steering="stub", min_state_dwell_s=2.25),
+        )
+        sim.run(0.1)
+        self.assertGreaterEqual(len(captured), 1)
+        obs = captured[0]
+        self.assertEqual(len(obs.bottlenecks), 1)
+        self.assertEqual(obs.bottlenecks[0].bottleneck_id, "door_bn")
+        self.assertEqual(obs.bottlenecks[0].lane_capacity, 1)
+        self.assertTrue(obs.bottlenecks[0].allowed_for_self)
+        self.assertIn("a2", obs.peers)
+        self.assertEqual(obs.peers["a2"].surface_id, "room")
+        self.assertEqual(obs.persona, persona)
+        self.assertEqual(obs.min_state_dwell_s, 2.25)
+        pl = obs.places["counter"]
+        self.assertEqual(pl.occupant_count, 1)
+        self.assertEqual(pl.dwell_range_s, (2.0, 4.0))
+        self.assertEqual(pl.action_tags, ("browse_counter",))

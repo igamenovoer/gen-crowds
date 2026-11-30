@@ -14,8 +14,13 @@ from gen_crowds import _core
 from gen_crowds.scene import NavScene
 
 from .mind import GoalQueueMind, Mind, MindState
-from .observation import NeighborObs, Observation, PlaceObs, PortalObs
-from .portal_arbitration import PassthroughPortalArbiter, PortalArbiter
+from .observation import BottleneckObs, NeighborObs, Observation, PeerObs, PlaceObs, PortalObs
+from .place_manager import PlaceSlotAllocator
+from .portal_arbitration import (
+    DeterministicPortalArbiter,
+    PassthroughPortalArbiter,
+    PortalArbiter,
+)
 from .trace import AvatarTrace, SimulationTrace, build_simulation_trace, compress_behavior_spans
 from .types import AvatarSpec, MindDecision, SimConfig, SteeringBackend
 
@@ -56,6 +61,8 @@ class _ActiveRoute:
     waypoint_portals: tuple[str | None, ...]
     waypoint_index: int
     found: bool
+    portal_ids: tuple[str, ...] = ()
+    bottleneck_ids: tuple[str, ...] = ()
 
 
 def _steering_enum(name: SteeringBackend) -> _core.SteeringKind:
@@ -108,9 +115,12 @@ class Simulation:
         self._scene = scene
         self._seed = int(seed)
         self._config = config if config is not None else SimConfig()
-        self._portal_arbiter: PortalArbiter = (
-            portal_arbiter if portal_arbiter is not None else PassthroughPortalArbiter()
-        )
+        if portal_arbiter is not None:
+            self._portal_arbiter: PortalArbiter = portal_arbiter
+        elif self._config.steering in ("powerlaw", "orca"):
+            self._portal_arbiter = DeterministicPortalArbiter(scene)
+        else:
+            self._portal_arbiter = PassthroughPortalArbiter()
         self._mind_interval_ticks = max(
             1, round(1.0 / (self._config.mind_hz * self._config.dt_s))
         )
@@ -131,7 +141,10 @@ class Simulation:
                     f"Avatar {spec.avatar_id!r} references unknown start_surface_id {spec.start_surface_id!r}"
                 )
             self._specs.append(spec)
-            self._minds.append(spec.mind if spec.mind is not None else GoalQueueMind(()))
+            mind = spec.mind if spec.mind is not None else GoalQueueMind(())
+            if hasattr(mind, "_bind_scene"):
+                mind._bind_scene(scene)  # type: ignore[attr-defined]
+            self._minds.append(mind)
             self._mind_states.append(MindState(rng=_derive_avatar_rng(self._seed, spec.avatar_id)))
 
             st = _core.AgentState()
@@ -163,11 +176,24 @@ class Simulation:
 
         self._step_index = 0
         self._time_s = 0.0
+        self._avatar_ids: tuple[str, ...] = tuple(spec.avatar_id for spec in self._specs)
+        self._companion_ids: frozenset[str] = frozenset(
+            spec.avatar_id
+            for spec, mind in zip(self._specs, self._minds)
+            if isinstance(getattr(mind, "leader_id", None), str)
+            and bool(getattr(mind, "leader_id", None))
+        )
+        self._place_allocator = PlaceSlotAllocator(scene)
+        self._mind_decisions: list[MindDecision] = [
+            MindDecision(mode="hold", gait="stand", action_tag="stand_idle")
+            for _ in self._specs
+        ]
         self._active_decisions: list[MindDecision] = [
             MindDecision(mode="hold", gait="stand", action_tag="stand_idle")
             for _ in self._specs
         ]
         self._pending_events: list[list[str]] = [[] for _ in self._specs]
+        self._intent_routes: list[_ActiveRoute | None] = [None for _ in self._specs]
         self._active_routes: list[_ActiveRoute | None] = [None for _ in self._specs]
         self._path_replan_counts: list[int] = [0 for _ in self._specs]
         self._degraded_route_warnings: list[str] = []
@@ -184,6 +210,10 @@ class Simulation:
     @property
     def scene(self) -> NavScene:
         return self._scene
+
+    @property
+    def portal_arbiter(self) -> PortalArbiter:
+        return self._portal_arbiter
 
     @property
     def seed(self) -> int:
@@ -211,12 +241,54 @@ class Simulation:
                     counts[pid] += 1
         return counts
 
+    def _passage_occupancy(self, states: Sequence[_core.AgentState]) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
+        """Return (portal_counts, bottleneck_counts) mapping id -> (active_count, waiting_count)."""
+        if hasattr(self._portal_arbiter, "get_passage_counts"):
+            return self._portal_arbiter.get_passage_counts()  # type: ignore[no-any-return]
+        portal_counts: dict[str, list[int]] = {pid: [0, 0] for pid in self._scene.portal_ids}
+        bn_counts: dict[str, list[int]] = {bid: [0, 0] for bid in self._scene.bottleneck_ids}
+        for i, st in enumerate(states):
+            if st.active_portal_id and st.active_portal_id in portal_counts:
+                portal_counts[st.active_portal_id][0] += 1
+            dec = self._active_decisions[i]
+            if dec.mode == "yield":
+                if dec.portal_id and dec.portal_id in portal_counts:
+                    portal_counts[dec.portal_id][1] += 1
+                if dec.bottleneck_id and dec.bottleneck_id in bn_counts:
+                    bn_counts[dec.bottleneck_id][1] += 1
+        return (
+            {k: (v[0], v[1]) for k, v in portal_counts.items()},
+            {k: (v[0], v[1]) for k, v in bn_counts.items()},
+        )
+
+    def _build_peers_map(self, states: Sequence[_core.AgentState]) -> Mapping[str, PeerObs]:
+        peers: dict[str, PeerObs] = {}
+        for i, spec in enumerate(self._specs):
+            st = states[i]
+            dec = self._active_decisions[i]
+            peers[spec.avatar_id] = PeerObs(
+                avatar_id=spec.avatar_id,
+                position_xyz=(float(st.position[0]), float(st.position[1]), float(st.position[2])),
+                velocity_xyz=(float(st.velocity[0]), float(st.velocity[1]), float(st.velocity[2])),
+                heading_rad=float(st.heading_rad),
+                speed_mps=float(st.speed_mps),
+                surface_id=str(st.surface_id),
+                mode=dec.mode,
+                target_place_id=dec.target_place_id,
+                gaze_target_xyz=dec.gaze_target_xyz,
+            )
+        return MappingProxyType(peers)
+
     def _build_observation(
         self,
         index: int,
         states: Sequence[_core.AgentState],
         place_counts: Mapping[str, int],
         events: tuple[str, ...],
+        *,
+        portal_counts: Mapping[str, tuple[int, int]] | None = None,
+        bottleneck_counts: Mapping[str, tuple[int, int]] | None = None,
+        peers_map: Mapping[str, PeerObs] | None = None,
     ) -> Observation:
         spec = self._specs[index]
         st = states[index]
@@ -232,6 +304,8 @@ class Simulation:
             )
             for n in raw_neighbors
         )
+        p_counts = portal_counts or {}
+        b_counts = bottleneck_counts or {}
         portals = tuple(
             PortalObs(
                 portal_id=p.portal_id,
@@ -248,23 +322,47 @@ class Simulation:
                 ),
                 bidirectional=p.bidirectional,
                 width_m=p.width_m,
+                lane_capacity=p.lane_capacity,
+                active_count=p_counts.get(p.portal_id, (0, 0))[0],
+                waiting_count=p_counts.get(p.portal_id, (0, 0))[1],
             )
             for p in self._scene.portals.values()
         )
-        places = MappingProxyType(
-            {
-                pid: PlaceObs(
-                    place_id=p.place_id,
-                    position_xyz=p.position_xyz,
-                    surface_id=p.surface_id,
-                    radius_m=p.radius_m,
-                    capacity=p.capacity,
-                    occupant_count=place_counts.get(pid, 0),
-                    gaze_target_xyz=p.gaze_target_xyz,
-                )
-                for pid, p in self._scene.places.items()
-            }
+        bottlenecks = tuple(
+            BottleneckObs(
+                bottleneck_id=b.bottleneck_id,
+                surface_id=b.surface_id,
+                kind=b.kind,
+                width_m=b.width_m,
+                lane_capacity=b.lane_capacity,
+                active_count=b_counts.get(b.bottleneck_id, (0, 0))[0],
+                waiting_count=b_counts.get(b.bottleneck_id, (0, 0))[1],
+                allowed_for_self=bool(
+                    b.allowed and (not b.allowed_roles or spec.profile.role in b.allowed_roles)
+                ),
+            )
+            for b in self._scene.bottlenecks.values()
         )
+        places_dict: dict[str, PlaceObs] = {}
+        pos_xyz = (float(st.position[0]), float(st.position[1]), float(st.position[2]))
+        for pid, p in self._scene.places.items():
+            assign = self._place_allocator.assignment_for(pid, spec.avatar_id, pos_xyz)
+            places_dict[pid] = PlaceObs(
+                place_id=p.place_id,
+                position_xyz=p.position_xyz,
+                surface_id=p.surface_id,
+                radius_m=p.radius_m,
+                capacity=p.capacity,
+                occupant_count=max(place_counts.get(pid, 0), assign.slot_holder_count),
+                gaze_target_xyz=p.gaze_target_xyz,
+                queue_count=assign.queue_count,
+                assigned_slot_xyz=assign.assigned_slot_xyz,
+                assigned_queue_rank=assign.assigned_queue_rank,
+                assigned_queue_xyz=assign.assigned_queue_xyz,
+                dwell_range_s=p.dwell_range_s,
+                action_tags=p.action_tags,
+            )
+        places = MappingProxyType(places_dict)
         return Observation(
             time_s=self._time_s,
             avatar_id=spec.avatar_id,
@@ -282,7 +380,40 @@ class Simulation:
             portals=portals,
             places=places,
             events=events,
+            bottlenecks=bottlenecks,
+            peers=peers_map if peers_map is not None else MappingProxyType({}),
+            persona=spec.profile.persona,
+            min_state_dwell_s=self._config.min_state_dwell_s,
         )
+
+    def _ensure_intent_route(
+        self, index: int, state: _core.AgentState, decision: MindDecision
+    ) -> _ActiveRoute | None:
+        if decision.mode != "move" or decision.target_xyz is None:
+            self._intent_routes[index] = None
+            return None
+        target_xyz = decision.target_xyz
+        target_surface = decision.target_surface_id or ""
+        if not target_surface:
+            target_surface = self._scene.locate_surface(target_xyz).surface_id
+        route = self._intent_routes[index]
+        needs_replan = (
+            route is None
+            or route.goal_surface_id != target_surface
+            or math.dist(route.goal_xyz, target_xyz) > 1e-4
+        )
+        if not needs_replan and route is not None and route.found:
+            idx = min(route.waypoint_index, len(route.waypoints_xyz) - 1)
+            active_portal = route.waypoint_portals[idx]
+            valid_surfaces = {route.waypoint_surfaces[idx]}
+            if active_portal is not None and idx > 0:
+                valid_surfaces.add(route.waypoint_surfaces[idx - 1])
+            if state.surface_id and state.surface_id not in valid_surfaces:
+                needs_replan = True
+        if needs_replan:
+            route = self._plan_route(index, state, target_xyz, target_surface)
+            self._intent_routes[index] = route
+        return route
 
     def _evaluate_minds(self, *, force_all: bool) -> None:
         states = self._stepper.states()
@@ -292,22 +423,101 @@ class Simulation:
             return
 
         place_counts = self._compute_place_occupancy(states)
+        portal_counts, bottleneck_counts = self._passage_occupancy(states)
+        peers_map = self._build_peers_map(states)
+        self._place_allocator.update(
+            self._avatar_ids,
+            states,
+            self._mind_decisions,
+            companion_ids=self._companion_ids,
+        )
         observations: dict[str, Observation] = {}
         proposed: dict[str, MindDecision] = {}
+        prev_target_places = [d.target_place_id for d in self._mind_decisions]
 
         for i, spec in enumerate(self._specs):
             events = tuple(self._pending_events[i])
             self._pending_events[i].clear()
+            obs = self._build_observation(
+                i,
+                states,
+                place_counts,
+                events,
+                portal_counts=portal_counts,
+                bottleneck_counts=bottleneck_counts,
+                peers_map=peers_map,
+            )
+            observations[spec.avatar_id] = obs
             if tactical_tick or events:
-                obs = self._build_observation(i, states, place_counts, events)
-                observations[spec.avatar_id] = obs
-                proposed[spec.avatar_id] = self._minds[i].decide(obs, self._mind_states[i])
-            else:
-                proposed[spec.avatar_id] = self._active_decisions[i]
+                dec = self._minds[i].decide(obs, self._mind_states[i])
+                self._mind_decisions[i] = dec
+            proposed[spec.avatar_id] = self._mind_decisions[i]
+
+        # If any avatar changed target_place_id (e.g., initial goal claim or queue_complete release),
+        # immediately sync PlaceSlotAllocator and refresh decisions for avatars whose place assignment changed.
+        if any(
+            self._mind_decisions[i].target_place_id != prev_target_places[i]
+            for i in range(len(self._specs))
+        ):
+            self._place_allocator.update(
+                self._avatar_ids,
+                states,
+                self._mind_decisions,
+                companion_ids=self._companion_ids,
+            )
+            for i, spec in enumerate(self._specs):
+                pid = self._mind_decisions[i].target_place_id
+                if not pid or pid not in self._scene.places:
+                    continue
+                old_pl = observations[spec.avatar_id].places[pid]
+                pos_xyz = (
+                    float(states[i].position[0]),
+                    float(states[i].position[1]),
+                    float(states[i].position[2]),
+                )
+                new_assign = self._place_allocator.assignment_for(pid, spec.avatar_id, pos_xyz)
+                if (
+                    new_assign.assigned_slot_xyz != old_pl.assigned_slot_xyz
+                    or new_assign.assigned_queue_rank != old_pl.assigned_queue_rank
+                    or new_assign.assigned_queue_xyz != old_pl.assigned_queue_xyz
+                ):
+                    obs_refreshed = self._build_observation(
+                        i,
+                        states,
+                        place_counts,
+                        (),
+                        portal_counts=portal_counts,
+                        bottleneck_counts=bottleneck_counts,
+                        peers_map=peers_map,
+                    )
+                    observations[spec.avatar_id] = obs_refreshed
+                    dec = self._minds[i].decide(obs_refreshed, self._mind_states[i])
+                    self._mind_decisions[i] = dec
+                    proposed[spec.avatar_id] = dec
+
+        if hasattr(self._portal_arbiter, "set_route_context"):
+            route_portals: dict[str, tuple[str, ...]] = {}
+            route_bottlenecks: dict[str, tuple[str, ...]] = {}
+            companion_leaders: dict[str, str] = {}
+            for i, spec in enumerate(self._specs):
+                dec = proposed[spec.avatar_id]
+                route = self._ensure_intent_route(i, states[i], dec)
+                if route is not None and route.found:
+                    route_portals[spec.avatar_id] = route.portal_ids
+                    route_bottlenecks[spec.avatar_id] = route.bottleneck_ids
+                leader = getattr(self._minds[i], "leader_id", None)
+                if isinstance(leader, str) and leader:
+                    companion_leaders[spec.avatar_id] = leader
+            self._portal_arbiter.set_route_context(  # type: ignore[attr-defined]
+                route_portals, route_bottlenecks, companion_leaders
+            )
 
         arbitrated = self._portal_arbiter.arbitrate(observations, proposed)
         for i, spec in enumerate(self._specs):
-            self._active_decisions[i] = arbitrated[spec.avatar_id]
+            dec = arbitrated[spec.avatar_id]
+            self._active_decisions[i] = dec
+            if dec.mode == "move" and self._intent_routes[i] is not None:
+                self._active_routes[i] = self._intent_routes[i]
 
     def _plan_route(
         self,
@@ -403,6 +613,8 @@ class Simulation:
             waypoint_portals=tuple(wp_portals),
             waypoint_index=start_wp_idx,
             found=True,
+            portal_ids=path.portal_ids,
+            bottleneck_ids=path.bottleneck_ids,
         )
 
     def _build_steering_command(
@@ -414,8 +626,13 @@ class Simulation:
             cmd.has_gaze_target = True
             cmd.gaze_target_xyz = decision.gaze_target_xyz
 
-        if decision.mode != "move" or decision.target_xyz is None:
-            self._active_routes[index] = None
+        if (
+            decision.mode not in ("move", "yield", "queue")
+            or decision.target_xyz is None
+            or decision.preferred_speed_mps <= 0.0
+        ):
+            if decision.mode not in ("yield", "queue"):
+                self._active_routes[index] = None
             cmd.active_move = False
             cmd.preferred_speed_mps = 0.0
             return cmd
@@ -425,6 +642,15 @@ class Simulation:
         if not target_surface:
             loc = self._scene.locate_surface(target_xyz)
             target_surface = loc.surface_id
+
+        # Yielding and queuing avatars walk to their staging/queue mark and then hold + face gaze target.
+        if decision.mode in ("yield", "queue"):
+            staging_tol = min(0.25, self._config.goal_tolerance_m)
+            d_stage = math.hypot(target_xyz[0] - state.position[0], target_xyz[1] - state.position[1])
+            if (not target_surface or state.surface_id == target_surface) and d_stage <= staging_tol:
+                cmd.active_move = False
+                cmd.preferred_speed_mps = 0.0
+                return cmd
 
         route = self._active_routes[index]
         needs_replan = (
@@ -447,7 +673,8 @@ class Simulation:
 
         assert route is not None
         if not route.found or not route.waypoints_xyz:
-            self._pending_events[index].append("portal_blocked")
+            if decision.mode == "move":
+                self._pending_events[index].append("portal_blocked")
             cmd.active_move = False
             cmd.preferred_speed_mps = 0.0
             return cmd
@@ -471,7 +698,11 @@ class Simulation:
         move_target = route.waypoints_xyz[idx]
         wp_target_surface = route.waypoint_surfaces[idx] or target_surface
         wp_portal = route.waypoint_portals[idx]
-        if decision.portal_id:
+        if (
+            decision.mode == "move"
+            and decision.portal_id
+            and decision.portal_id in self._scene.portals
+        ):
             active_portal_id = decision.portal_id
         elif wp_portal and state.surface_id != wp_target_surface:
             active_portal_id = wp_portal
@@ -513,7 +744,14 @@ class Simulation:
             if dec.mode == "move" and dec.target_xyz is not None:
                 tol = self._config.goal_tolerance_m
                 if dec.target_place_id and dec.target_place_id in self._scene.places:
-                    tol = max(tol, self._scene.places[dec.target_place_id].radius_m)
+                    pl = self._scene.places[dec.target_place_id]
+                    if pl.capacity > 1 and math.hypot(
+                        dec.target_xyz[0] - pl.position_xyz[0],
+                        dec.target_xyz[1] - pl.position_xyz[1],
+                    ) > 1e-3:
+                        tol = max(tol, 0.30)
+                    else:
+                        tol = max(tol, pl.radius_m)
                 target_surf = dec.target_surface_id or st.surface_id
                 if st.surface_id == target_surf:
                     d_xy = math.hypot(
@@ -577,6 +815,10 @@ class Simulation:
                 behavior_spans=compress_behavior_spans(self._timestamps_s, decisions),
             )
 
+        extra_deadlocks: tuple[str, ...] = ()
+        if hasattr(self._portal_arbiter, "watchdog_warnings"):
+            extra_deadlocks = tuple(self._portal_arbiter.watchdog_warnings)  # type: ignore[attr-defined]
+
         return build_simulation_trace(
             seed=self._seed,
             dt_s=self._config.dt_s,
@@ -587,4 +829,5 @@ class Simulation:
             stall_duration_s=self._config.stall_duration_s,
             body_radii_m={spec.avatar_id: spec.profile.body_radius_m for spec in self._specs},
             degraded_route_warnings=self._degraded_route_warnings,
+            extra_deadlock_warnings=extra_deadlocks,
         )

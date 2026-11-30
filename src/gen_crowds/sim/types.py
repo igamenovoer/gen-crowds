@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
+
+import numpy as np
 
 if TYPE_CHECKING:
     from .mind import Mind
@@ -42,6 +46,54 @@ def _check_vec3(value: tuple[float, float, float], label: str) -> tuple[float, f
 
 
 @dataclass(frozen=True, slots=True)
+class Persona:
+    """Deterministic behavioral traits influencing pace, dwell duration, patience, and place preference."""
+
+    pace_scale: float = 1.0
+    dwell_scale: float = 1.0
+    patience_s: float = 6.0
+    place_affinities: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        _check_positive(self.pace_scale, "pace_scale")
+        _check_positive(self.dwell_scale, "dwell_scale")
+        _check_nonnegative(self.patience_s, "patience_s")
+        if not isinstance(self.place_affinities, Mapping):
+            raise ValueError("place_affinities must be a mapping of place_id to finite float")
+        normalized: dict[str, float] = {}
+        for k, v in sorted(self.place_affinities.items()):
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"place_affinities key must be a non-empty string, got {k!r}")
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"place_affinities[{k!r}] must be finite, got {v!r}")
+            normalized[k] = fv
+        object.__setattr__(self, "place_affinities", MappingProxyType(normalized))
+
+    @classmethod
+    def sample(
+        cls,
+        rng: np.random.Generator,
+        *,
+        place_ids: Sequence[str] = (),
+    ) -> Persona:
+        """Deterministically sample a varied human persona from an avatar RNG stream."""
+        pace_scale = round(float(rng.uniform(0.82, 1.22)), 4)
+        dwell_scale = round(float(rng.uniform(0.70, 1.45)), 4)
+        patience_s = round(float(rng.uniform(3.0, 10.0)), 4)
+        affinities = {
+            pid: round(float(rng.uniform(-0.25, 0.35)), 4)
+            for pid in sorted(set(place_ids))
+        }
+        return cls(
+            pace_scale=pace_scale,
+            dwell_scale=dwell_scale,
+            patience_s=patience_s,
+            place_affinities=affinities,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AvatarProfile:
     """Physical dimensions and human locomotion limits for an avatar."""
 
@@ -56,6 +108,7 @@ class AvatarProfile:
     max_yaw_rate_rad_s: float = 2.2
     sensing_radius_m: float = 6.0
     role: str = "visitor"
+    persona: Persona | None = None
 
     def __post_init__(self) -> None:
         _check_positive(self.body_radius_m, "body_radius_m")
@@ -78,6 +131,8 @@ class AvatarProfile:
         _check_positive(self.sensing_radius_m, "sensing_radius_m")
         if not isinstance(self.role, str) or not self.role.strip():
             raise ValueError("role must be a non-empty string")
+        if self.persona is not None and not isinstance(self.persona, Persona):
+            raise ValueError("persona must be a Persona instance or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +260,7 @@ class MindDecision:
     gaze_target_xyz: tuple[float, float, float] | None = None
     interaction_peer_id: str | None = None
     portal_id: str | None = None
+    bottleneck_id: str | None = None
     priority: float = 0.0
 
     def __post_init__(self) -> None:
@@ -231,6 +287,7 @@ class SimConfig:
     stall_speed_threshold_mps: float = 0.05
     stall_duration_s: float = 3.0
     allow_tight_corridor_fallback: bool = True
+    min_state_dwell_s: float = 1.5
 
     def __post_init__(self) -> None:
         _check_positive(self.dt_s, "dt_s")
@@ -245,6 +302,7 @@ class SimConfig:
         _check_positive(self.stall_duration_s, "stall_duration_s")
         if not isinstance(self.allow_tight_corridor_fallback, bool):
             raise ValueError("allow_tight_corridor_fallback must be a bool")
+        _check_nonnegative(self.min_state_dwell_s, "min_state_dwell_s")
 
 
 @dataclass(frozen=True, slots=True)

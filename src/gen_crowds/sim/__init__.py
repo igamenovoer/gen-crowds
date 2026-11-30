@@ -1,8 +1,12 @@
 """Public Stage 1 autonomous crowd simulation API."""
 
-from .mind import GoalQueueMind, Mind, MindState, UtilityRoamMind
-from .observation import NeighborObs, Observation, PlaceObs, PortalObs
-from .portal_arbitration import PassthroughPortalArbiter, PortalArbiter
+from .mind import CompanionMind, GoalQueueMind, Mind, MindState, UtilityRoamMind
+from .observation import BottleneckObs, NeighborObs, Observation, PeerObs, PlaceObs, PortalObs
+from .portal_arbitration import (
+    DeterministicPortalArbiter,
+    PassthroughPortalArbiter,
+    PortalArbiter,
+)
 from .simulation import AvatarFrame, Simulation, StepSnapshot
 from .trace import (
     AvatarTrace,
@@ -22,6 +26,7 @@ from .types import (
     GoToPoint,
     Hold,
     MindDecision,
+    Persona,
     RoamPlaces,
     SimConfig,
     SteeringBackend,
@@ -34,7 +39,10 @@ __all__ = [
     "AvatarTrace",
     "BehaviorMode",
     "BehaviorSpan",
+    "BottleneckObs",
     "ClosestPairRecord",
+    "CompanionMind",
+    "DeterministicPortalArbiter",
     "FollowWaypoints",
     "Gait",
     "Goal",
@@ -48,6 +56,8 @@ __all__ = [
     "NeighborObs",
     "Observation",
     "PassthroughPortalArbiter",
+    "PeerObs",
+    "Persona",
     "PlaceObs",
     "PortalArbiter",
     "PortalObs",
