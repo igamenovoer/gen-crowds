@@ -45,6 +45,8 @@ from .io import (
 )
 from .orchestrator import (
     derive_window_seed,
+    iter_avatar_motion,
+    prepare_motion_window,
     synthesize_crowd_motion,
     synthesize_window_retake,
 )
@@ -100,6 +102,8 @@ __all__ = [
     "compute_motion_window_request_fingerprint",
     "compute_skeleton_track_fingerprint",
     "derive_window_seed",
+    "iter_avatar_motion",
+    "prepare_motion_window",
     "load_animated_crowd",
     "load_capabilities",
     "load_motion_window_request",

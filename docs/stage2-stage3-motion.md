@@ -60,6 +60,23 @@ print(
 )
 ```
 
+## Prepare a window and generate selected actors
+
+Use the full compiled episode for both operations. Window preparation consumes no model resources. It derives the window seed from the episode by default. Pass `seed=` to override the final window seed. For a later pose-seeded window, pass the predecessor's `initial_pose` to obtain the effective request and fingerprint.
+
+```python
+request = gc.prepare_motion_window(episode, "guest-01", 0, generator.capabilities())
+request_id = gc.compute_motion_window_request_fingerprint(request)
+
+for actor in gc.iter_avatar_motion(
+    episode, generator, avatar_ids=["guest-01", "guest-02"], max_workers=2
+):
+    actor_id, = actor.avatar_ids
+    actor.save(f"{actor_id}.json")
+```
+
+Each result contains one actor's stitched track, window provenance and the original scene, trace and episode fingerprints. The iterator accepts a base seed override using the same convention as `synthesize_crowd_motion`. With one worker, the iterator processes one actor at a time and releases consumed tracks. With multiple workers, overlap blending can parallelize windows within an actor. Pose-seeded chains can parallelize across actors and yield in completion order. Use actor IDs to assemble the result index.
+
 ## Stage 2 Motion-Act Compiler (`gen_crowds.compile`)
 
 `compile_crowd_episode(scene, trace, *, capabilities=None, config=None, avatar_profiles=None) -> CrowdEpisode` performs four deterministic offline passes using full-episode hindsight:

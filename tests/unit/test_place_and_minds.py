@@ -1,9 +1,11 @@
 """Unit tests for PlaceSlotAllocator, persona minds, hysteresis, and CompanionMind."""
 
+from dataclasses import replace
 import math
 import unittest
 
 import gen_crowds as gc
+import numpy as np
 from gen_crowds.sim.place_manager import PlaceSlotAllocator
 
 
@@ -124,6 +126,33 @@ class PlaceSlotAllocatorUnitTests(unittest.TestCase):
 
 
 class StatefulMindsUnitTests(unittest.TestCase):
+    def test_only_the_active_goal_consumes_arrival_and_named_surface_controls_dwell(self) -> None:
+        here = (2.0, 2.0, 0.0)
+        upstairs = (2.0, 2.0, 3.0)
+        far = (9.0, 2.0, 3.0)
+        mind = gc.GoalQueueMind([
+            gc.GoToPoint((2.4, 2.0, 0.0), tolerance_m=0.1),
+            gc.GoToPoint(here),
+            gc.GoToPoint(upstairs, surface_id="upper", dwell_s=1.0),
+            gc.GoToPoint(far, surface_id="upper"),
+        ])
+        state = gc.MindState(rng=np.random.default_rng(10))
+        obs = gc.Observation(
+            time_s=0.0, avatar_id="visitor", role="visitor", position_xyz=here,
+            velocity_xyz=(0.0, 0.0, 0.0), heading_rad=0.0, speed_mps=0.0,
+            surface_id="lower", active_portal_id=None, wall_clearance_m=1.0,
+            nearest_neighbor_dist_m=4.0, preferred_speed_mps=1.0,
+            neighbors=(), portals=(), places={}, events=("goal_reached",),
+        )
+        self.assertEqual(mind.decide(obs, state).target_xyz, upstairs)
+        self.assertEqual(state.active_goal_index, 2)
+        self.assertIsNone(state.dwell_until_s)
+        self.assertEqual(mind.decide(obs, state).mode, "move")
+        above = replace(obs, surface_id="upper", position_xyz=upstairs)
+        self.assertEqual(mind.decide(above, state).mode, "hold")
+        self.assertEqual(mind.decide(replace(above, time_s=0.5), state).mode, "hold")
+        self.assertEqual(mind.decide(replace(above, time_s=1.0), state).target_xyz, far)
+
     def _two_place_scene(self) -> gc.NavScene:
         return (
             gc.NavSceneBuilder()

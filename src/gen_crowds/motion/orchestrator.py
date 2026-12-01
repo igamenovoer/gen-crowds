@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from hashlib import sha256
 import math
 from typing import TYPE_CHECKING
@@ -150,6 +150,39 @@ def _build_window_request(
     )
 
 
+def prepare_motion_window(
+    episode: CrowdEpisode,
+    avatar_id: str,
+    window_index: int,
+    capabilities: MotionBackendCapabilities,
+    *,
+    seed: int | None = None,
+    initial_pose: PoseSnapshot | None = None,
+    retake_index: int = 0,
+    tightness_override: TightnessTier | None = None,
+) -> MotionWindowRequest:
+    """Prepare the neutral request on the backend's output clock, without generation.
+
+    An explicit seed is the final window seed. By default it is derived from
+    the episode, avatar, window and retake. For pose-seeded continuation the
+    effective runtime request also includes the preceding window's tail pose.
+    """
+    windows = episode.avatars[avatar_id].windows
+    if isinstance(window_index, bool) or not isinstance(window_index, int):
+        raise ValueError("window_index must be an integer")
+    if not 0 <= window_index < len(windows):
+        raise IndexError(f"Window {window_index} outside avatar {avatar_id!r}'s {len(windows)} windows")
+    if not isinstance(capabilities, MotionBackendCapabilities):
+        raise TypeError("capabilities must be MotionBackendCapabilities")
+    if seed is None:
+        seed = derive_window_seed(episode.seed, avatar_id, window_index, retake_index)
+    return _build_window_request(
+        episode, avatar_id, windows[window_index], capabilities,
+        seed=seed, initial_pose=initial_pose, retake_index=retake_index,
+        tightness_override=tightness_override,
+    )
+
+
 def _validate_generated_window(request: MotionWindowRequest, track: SkeletonTrack) -> SkeletonTrack:
     if not isinstance(track, SkeletonTrack):
         raise ValueError(
@@ -258,14 +291,9 @@ def _slice_stitched_track_for_window(
     )
 
 
-def synthesize_crowd_motion(
-    episode: CrowdEpisode,
-    generator: MotionGenerator,
-    *,
-    seed: int | None = None,
-    max_workers: int | None = None,
-) -> AnimatedCrowd:
-    """Synthesize articulated 3D skeletons for all avatars in a Stage 2 CrowdEpisode."""
+def _execution_settings(
+    episode: CrowdEpisode, generator: MotionGenerator, seed: int | None, max_workers: int | None
+) -> tuple[MotionBackendCapabilities, int, int]:
     if not isinstance(generator, MotionGenerator):
         raise TypeError("generator must implement the MotionGenerator protocol")
     caps = generator.capabilities()
@@ -283,7 +311,77 @@ def synthesize_crowd_motion(
     else:
         effective_workers = caps.max_concurrency
 
-    ordered_ids = list(episode.avatar_ids)
+    return caps, base_seed, effective_workers
+
+
+def iter_avatar_motion(
+    episode: CrowdEpisode,
+    generator: MotionGenerator,
+    *,
+    avatar_ids: Iterable[str] | None = None,
+    seed: int | None = None,
+    max_workers: int | None = None,
+) -> Iterator[AnimatedCrowd]:
+    """Yield single-avatar results bound to the original episode, retaining bounded work.
+
+    Overlap-blend windows use the worker pool within one active avatar.
+    Independent pose-seeded chains can run concurrently across avatars and
+    yield in completion order. Consumers identify each result by avatar ID.
+    """
+    caps, base_seed, workers = _execution_settings(episode, generator, seed, max_workers)
+    ids = episode.avatar_ids if avatar_ids is None else tuple(avatar_ids)
+    if len(set(ids)) != len(ids):
+        raise ValueError("Selected avatar IDs must be unique")
+    for aid in ids:
+        if aid not in episode.avatars:
+            raise KeyError(f"Unknown avatar ID {aid!r}")
+
+    if caps.continuation_mode == "overlap_blend" or workers == 1 or len(ids) <= 1:
+        for aid in ids:
+            yield _synthesize_selection(episode, generator, (aid,), caps, base_seed, workers)
+        return
+
+    # Keep at most one active actor per worker, even if the consumer pauses.
+    remaining = iter(ids)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        def submit(aid: str):
+            return pool.submit(_synthesize_selection, episode, generator, (aid,), caps, base_seed, 1)
+
+        pending = {submit(next(remaining)) for _ in range(min(workers, len(ids)))}
+        try:
+            while pending:
+                finished = next(as_completed(pending))
+                pending.remove(finished)
+                yield finished.result()
+                del finished
+                next_id = next(remaining, None)
+                if next_id is not None:
+                    pending.add(submit(next_id))
+        finally:
+            for future in pending:
+                future.cancel()
+
+
+def synthesize_crowd_motion(
+    episode: CrowdEpisode,
+    generator: MotionGenerator,
+    *,
+    seed: int | None = None,
+    max_workers: int | None = None,
+) -> AnimatedCrowd:
+    """Synthesize articulated 3D skeletons for all avatars in a Stage 2 CrowdEpisode."""
+    caps, base_seed, workers = _execution_settings(episode, generator, seed, max_workers)
+    return _synthesize_selection(episode, generator, episode.avatar_ids, caps, base_seed, workers)
+
+
+def _synthesize_selection(
+    episode: CrowdEpisode,
+    generator: MotionGenerator,
+    ordered_ids: Sequence[str],
+    caps: MotionBackendCapabilities,
+    base_seed: int,
+    effective_workers: int,
+) -> AnimatedCrowd:
     requests_by_avatar: dict[str, list[MotionWindowRequest]] = {}
     window_tracks_by_avatar: dict[str, list[SkeletonTrack]] = {}
 

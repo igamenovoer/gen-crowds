@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import gc
 import math
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 
 import numpy as np
 
@@ -21,6 +24,10 @@ from gen_crowds.motion import (
     MotionWindowRequest,
     SkeletonTrack,
     axis_angle_to_quat_wxyz,
+    compute_motion_window_request_fingerprint,
+    compute_skeleton_track_fingerprint,
+    iter_avatar_motion,
+    prepare_motion_window,
     load_animated_crowd,
     quat_wxyz_to_axis_angle,
     save_animated_crowd,
@@ -276,6 +283,73 @@ class SeamStitchingTests(unittest.TestCase):
 
 
 class OrchestratorAndRetakeTests(unittest.TestCase):
+    def test_selected_actors_and_request_preview_match_full_synthesis(self) -> None:
+        for mode in ("overlap_blend", "seed_keyframe"):
+            with self.subTest(mode=mode):
+                class BatchGenerator(_InstrumentedMockGenerator):
+                    def capabilities(self):
+                        return replace(super().capabilities(), output_fps=20.0, supports_batch=True)
+
+                    def generate_batch(self, requests):
+                        self.batch_called = True
+                        return [self.generate_window(req) for req in requests]
+
+                settings = dict(continuation_mode=mode, max_window_duration_s=3.0,
+                                overlap_duration_s=0.5 if mode == "overlap_blend" else 0.0)
+                reference = BatchGenerator(**settings)
+                _, episode = _make_multi_avatar_episode(4, 6.0, reference.capabilities())
+                full = synthesize_crowd_motion(episode, reference, max_workers=1)
+                captures = {(r.avatar_id, r.window_index): r for r in reference.calls}
+                selected = BatchGenerator(**settings, delay_s=0.001)
+                ids = ("guest-03", "guest-01")
+                observed = set()
+                for result in iter_avatar_motion(episode, selected, avatar_ids=ids, max_workers=2):
+                    aid, = result.avatar_ids
+                    observed.add(aid)
+                    self.assertEqual(result.episode_fingerprint, full.episode_fingerprint)
+                    self.assertEqual(result.trace_fingerprint, full.trace_fingerprint)
+                    self.assertEqual(result.scene_fingerprint, full.scene_fingerprint)
+                    self.assertEqual(result.provenance[aid], full.provenance[aid])
+                    self.assertEqual(compute_skeleton_track_fingerprint(result.tracks[aid]),
+                                     compute_skeleton_track_fingerprint(full.tracks[aid]))
+                self.assertEqual(observed, set(ids))
+                self.assertEqual({r.avatar_id for r in selected.calls}, set(ids))
+                self.assertLessEqual(selected.peak_active, 2)
+                if mode == "overlap_blend":
+                    self.assertTrue(reference.batch_called and selected.batch_called)
+                for req in selected.calls:
+                    captured = captures[(req.avatar_id, req.window_index)]
+                    prepared = prepare_motion_window(episode, req.avatar_id, req.window_index,
+                                                     selected.capabilities(), initial_pose=req.initial_pose)
+                    expected = compute_motion_window_request_fingerprint(captured)
+                    self.assertEqual(compute_motion_window_request_fingerprint(req), expected)
+                    self.assertEqual(compute_motion_window_request_fingerprint(prepared), expected)
+                    np.testing.assert_allclose(np.diff(prepared.timestamps_s), 1 / 20.0)
+                    if mode == "seed_keyframe" and req.window_index:
+                        preflight = prepare_motion_window(episode, req.avatar_id, req.window_index,
+                                                          selected.capabilities())
+                        self.assertNotEqual(compute_motion_window_request_fingerprint(preflight), expected)
+
+    def test_selection_validates_all_ids_and_releases_consumed_tracks(self) -> None:
+        generator = _InstrumentedMockGenerator()
+        _, episode = _make_multi_avatar_episode(3, 3.0, generator.capabilities())
+        for ids, error in ((("guest-01", "missing"), KeyError),
+                           (("guest-01", "guest-01"), ValueError)):
+            with self.assertRaises(error):
+                list(iter_avatar_motion(episode, generator, avatar_ids=ids))
+            self.assertEqual(generator.calls, [])
+        iterator = iter_avatar_motion(episode, generator, max_workers=1)
+        first = next(iterator)
+        self.assertEqual({r.avatar_id for r in generator.calls}, {"guest-01"})
+        previous = weakref.ref(first.tracks["guest-01"].joint_world_positions_xyz)
+        del first
+        second = next(iterator)
+        self.assertEqual(second.avatar_ids, ("guest-02",))
+        gc.collect()
+        self.assertIsNone(previous())
+        iterator.close()
+        self.assertEqual({r.avatar_id for r in generator.calls}, {"guest-01", "guest-02"})
+
     def test_concurrent_max_workers_1_vs_3_bit_for_bit_identical(self) -> None:
         caps = MotionBackendCapabilities(
             backend_name="mock-multi-gpu",

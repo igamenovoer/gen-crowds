@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
@@ -83,6 +83,12 @@ class GoalQueueMind:
     def goals(self) -> tuple[Goal, ...]:
         return self._goals
 
+    def _advance_goal(self, obs: Observation, state: MindState) -> MindDecision:
+        state.active_goal_index += 1
+        if "goal_reached" in obs.events:
+            obs = replace(obs, events=tuple(event for event in obs.events if event != "goal_reached"))
+        return self.decide(obs, state)
+
     def decide(self, obs: Observation, state: MindState) -> MindDecision:
         if state.active_goal_index >= len(self._goals):
             state.queue_since_s = None
@@ -102,8 +108,7 @@ class GoalQueueMind:
                 state.dwell_until_s = obs.time_s + goal.duration_s
             if obs.time_s >= state.dwell_until_s - 1e-9:
                 state.dwell_until_s = None
-                state.active_goal_index += 1
-                return self.decide(obs, state)
+                return self._advance_goal(obs, state)
             return MindDecision(
                 mode="hold",
                 gait="stand",
@@ -126,8 +131,7 @@ class GoalQueueMind:
                 state.queue_since_s = None
                 if obs.time_s >= state.dwell_until_s - 1e-9:
                     state.dwell_until_s = None
-                    state.active_goal_index += 1
-                    return self.decide(obs, state)
+                    return self._advance_goal(obs, state)
                 return MindDecision(
                     mode="interact",
                     target_place_id=goal.place_id,
@@ -169,9 +173,7 @@ class GoalQueueMind:
                 if (place.capacity > 1 and place.assigned_slot_xyz is not None)
                 else place.radius_m
             )
-            if (dist <= arrive_tol and obs.surface_id == place.surface_id) or (
-                "goal_reached" in obs.events
-            ):
+            if obs.surface_id == place.surface_id and (dist <= arrive_tol or "goal_reached" in obs.events):
                 if goal.dwell_s > 0.0:
                     state.dwell_until_s = obs.time_s + goal.dwell_s
                     return MindDecision(
@@ -182,8 +184,7 @@ class GoalQueueMind:
                         goal_id=goal_id,
                         gaze_target_xyz=gaze,
                     )
-                state.active_goal_index += 1
-                return self.decide(obs, state)
+                return self._advance_goal(obs, state)
 
             if "portal_blocked" in obs.events:
                 return MindDecision(
@@ -211,8 +212,7 @@ class GoalQueueMind:
             if state.dwell_until_s is not None:
                 if obs.time_s >= state.dwell_until_s - 1e-9:
                     state.dwell_until_s = None
-                    state.active_goal_index += 1
-                    return self.decide(obs, state)
+                    return self._advance_goal(obs, state)
                 return MindDecision(
                     mode="hold",
                     gait="stand",
@@ -221,7 +221,8 @@ class GoalQueueMind:
                     gaze_target_xyz=goal.gaze_target_xyz,
                 )
             dist = _distance_xy(obs.position_xyz, goal.target_xyz)
-            if dist <= goal.tolerance_m or "goal_reached" in obs.events:
+            on_target_surface = goal.surface_id is None or obs.surface_id == goal.surface_id
+            if on_target_surface and (dist <= goal.tolerance_m or "goal_reached" in obs.events):
                 if goal.dwell_s > 0.0:
                     state.dwell_until_s = obs.time_s + goal.dwell_s
                     return MindDecision(
@@ -231,8 +232,7 @@ class GoalQueueMind:
                         goal_id=goal_id,
                         gaze_target_xyz=goal.gaze_target_xyz,
                     )
-                state.active_goal_index += 1
-                return self.decide(obs, state)
+                return self._advance_goal(obs, state)
             speed = (
                 goal.speed_mps
                 if goal.speed_mps is not None
@@ -255,8 +255,7 @@ class GoalQueueMind:
                 if obs.time_s >= state.dwell_until_s - 1e-9:
                     state.dwell_until_s = None
                     state.waypoint_index = 0
-                    state.active_goal_index += 1
-                    return self.decide(obs, state)
+                    return self._advance_goal(obs, state)
                 return MindDecision(
                     mode="hold",
                     gait="stand",
@@ -281,8 +280,7 @@ class GoalQueueMind:
                         goal_id=goal_id,
                     )
                 state.waypoint_index = 0
-                state.active_goal_index += 1
-                return self.decide(obs, state)
+                return self._advance_goal(obs, state)
 
             speed = (
                 goal.speed_mps
