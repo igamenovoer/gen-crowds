@@ -1,6 +1,6 @@
 """Autonomous stateful crowd simulation and neural skeleton animation for general 3D scenes."""
 
-from . import compile, motion, prep
+from . import compile, ground, motion, prep, verify
 from ._core import core_version, cpp_standard
 from .compile import (
     EPISODE_SCHEMA_VERSION,
@@ -13,6 +13,17 @@ from .compile import (
     compute_crowd_episode_fingerprint,
     load_crowd_episode,
     save_crowd_episode,
+)
+from .ground import (
+    AvatarGroundingReport,
+    GroundedTrackResult,
+    GroundingBackend,
+    GroundingConfig,
+    GroundingResult,
+    NavSceneVerticalGrounder,
+    Stage4GroundingReport,
+    ground_animated_crowd,
+    ground_skeleton_track,
 )
 from .motion import (
     MOTION_SCHEMA_VERSION,
@@ -121,11 +132,27 @@ from .sim import (
     StepSnapshot,
     UtilityRoamMind,
 )
+from .verify import (
+    AUDIT_SCHEMA_VERSION,
+    AuditConfig,
+    AuditViolation,
+    AvatarAuditSummary,
+    RetakeAttemptRecord,
+    RetakeConfig,
+    Stage5CrowdAudit,
+    VerifiedCrowdResult,
+    audit_animated_crowd,
+    compute_crowd_audit_fingerprint,
+    load_crowd_audit,
+    save_crowd_audit,
+    verify_and_recover_crowd,
+)
 
 __version__ = core_version()
 
 __all__ = [
     "__version__",
+    "AUDIT_SCHEMA_VERSION",
     "EPISODE_SCHEMA_VERSION",
     "MOTION_SCHEMA_VERSION",
     "NAVSCENE_FRAME",
@@ -135,7 +162,11 @@ __all__ = [
     "PREVIEW_PARENT_INDICES",
     "PREVIEW_SEMANTICS",
     "AnimatedCrowd",
+    "AuditConfig",
+    "AuditViolation",
+    "AvatarAuditSummary",
     "AvatarFrame",
+    "AvatarGroundingReport",
     "AvatarProfile",
     "AvatarSpec",
     "AvatarTrace",
@@ -162,6 +193,10 @@ __all__ = [
     "GoalQueueMind",
     "GoToPlace",
     "GoToPoint",
+    "GroundedTrackResult",
+    "GroundingBackend",
+    "GroundingConfig",
+    "GroundingResult",
     "Hold",
     "KinematicPreviewGenerator",
     "Mind",
@@ -174,6 +209,7 @@ __all__ = [
     "MotionWindowRequest",
     "NavScene",
     "NavSceneBuilder",
+    "NavSceneVerticalGrounder",
     "NeighborObs",
     "Observation",
     "PassthroughPortalArbiter",
@@ -191,6 +227,8 @@ __all__ = [
     "PrepReport",
     "PreparedNavSurface",
     "PreparedSurfaceBatch",
+    "RetakeAttemptRecord",
+    "RetakeConfig",
     "RoamPlaces",
     "RotationFormat",
     "SeamKind",
@@ -201,20 +239,25 @@ __all__ = [
     "SkeletonTrack",
     "Stage1Audit",
     "Stage2Audit",
+    "Stage4GroundingReport",
+    "Stage5CrowdAudit",
     "SteeringBackend",
     "StepSnapshot",
     "StitchResult",
     "SurfaceQuery",
     "TightnessTier",
     "UtilityRoamMind",
+    "VerifiedCrowdResult",
     "WindowProvenance",
     "WindowSeam",
+    "audit_animated_crowd",
     "bake_from_polygons",
     "bake_from_triangles",
     "compile",
     "compile_crowd_episode",
     "compute_animated_crowd_fingerprint",
     "compute_capabilities_fingerprint",
+    "compute_crowd_audit_fingerprint",
     "compute_crowd_episode_fingerprint",
     "compute_motion_window_request_fingerprint",
     "compute_navscene_fingerprint",
@@ -223,8 +266,12 @@ __all__ = [
     "cpp_standard",
     "derive_window_seed",
     "detect_bottlenecks",
+    "ground",
+    "ground_animated_crowd",
+    "ground_skeleton_track",
     "load_animated_crowd",
     "load_capabilities",
+    "load_crowd_audit",
     "load_crowd_episode",
     "load_motion_window_request",
     "load_navscene",
@@ -233,6 +280,7 @@ __all__ = [
     "prep",
     "save_animated_crowd",
     "save_capabilities",
+    "save_crowd_audit",
     "save_crowd_episode",
     "save_motion_window_request",
     "save_navscene",
@@ -240,4 +288,6 @@ __all__ = [
     "stitch_window_tracks",
     "synthesize_crowd_motion",
     "synthesize_window_retake",
+    "verify",
+    "verify_and_recover_crowd",
 ]
