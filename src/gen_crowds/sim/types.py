@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
+import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
@@ -16,10 +17,48 @@ if TYPE_CHECKING:
 SteeringBackend = Literal["stub", "powerlaw", "orca"]
 BehaviorMode = Literal["move", "yield", "queue", "hold", "interact"]
 Gait = Literal["stroll", "walk", "brisk_walk", "jog", "stand"]
+DwellDistributionKind = Literal["fixed", "uniform", "exponential"]
 
 _VALID_STEERING_BACKENDS = frozenset({"stub", "powerlaw", "orca"})
 _VALID_MODES = frozenset({"move", "yield", "queue", "hold", "interact"})
 _VALID_GAITS = frozenset({"stroll", "walk", "brisk_walk", "jog", "stand"})
+_MOVING_GAITS = frozenset({"stroll", "walk", "brisk_walk", "jog"})
+_VALID_DWELL_KINDS = frozenset({"fixed", "uniform", "exponential"})
+
+
+def gait_for_speed(speed_mps: float) -> Gait:
+    """Map a scalar locomotion speed (m/s) to its discrete Gait label."""
+    if isinstance(speed_mps, bool):
+        raise ValueError(f"speed_mps must be a finite real number, got {speed_mps!r}")
+    val = float(speed_mps)
+    if not math.isfinite(val):
+        raise ValueError(f"speed_mps must be finite, got {speed_mps!r}")
+    if val <= 0.1:
+        return "stand"
+    if val < 0.9:
+        return "stroll"
+    if val < 1.3:
+        return "walk"
+    if val < 1.6:
+        return "brisk_walk"
+    return "jog"
+
+
+def _pace_regime_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return slug or "regime"
+
+
+def _check_real_positive(value: float, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be positive and finite, got {value!r}")
+    return _check_positive(value, label)
+
+
+def _check_real_nonnegative(value: float, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be non-negative and finite, got {value!r}")
+    return _check_nonnegative(value, label)
 
 
 def _check_positive(value: float, label: str) -> float:
@@ -322,3 +361,294 @@ class AvatarSpec:
         _check_vec3(self.start_xyz, "start_xyz")
         if not math.isfinite(float(self.start_heading_rad)):
             raise ValueError("start_heading_rad must be finite")
+
+
+@dataclass(frozen=True, slots=True)
+class PaceDwellDistribution:
+    """Distribution over how long a committed moving pace regime persists before switching."""
+
+    kind: DwellDistributionKind
+    min_s: float
+    max_s: float | None = None
+    mean_extra_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in _VALID_DWELL_KINDS:
+            raise ValueError(
+                f"Unsupported dwell distribution kind {self.kind!r}; expected one of {sorted(_VALID_DWELL_KINDS)}"
+            )
+        min_s = _check_real_positive(self.min_s, "PaceDwellDistribution.min_s")
+        object.__setattr__(self, "min_s", min_s)
+
+        max_s: float | None = None
+        if self.max_s is not None:
+            max_s = _check_real_positive(self.max_s, "PaceDwellDistribution.max_s")
+            if max_s < min_s:
+                raise ValueError(
+                    f"PaceDwellDistribution.max_s ({max_s}) must be >= min_s ({min_s})"
+                )
+        object.__setattr__(self, "max_s", max_s)
+
+        mean_extra_s: float | None = None
+        if self.mean_extra_s is not None:
+            mean_extra_s = _check_real_positive(
+                self.mean_extra_s, "PaceDwellDistribution.mean_extra_s"
+            )
+        object.__setattr__(self, "mean_extra_s", mean_extra_s)
+
+        if self.kind == "fixed":
+            if max_s is not None and not math.isclose(max_s, min_s, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    f"PaceDwellDistribution with kind='fixed' cannot have max_s ({max_s}) != min_s ({min_s})"
+                )
+            if mean_extra_s is not None:
+                raise ValueError(
+                    "PaceDwellDistribution with kind='fixed' does not accept mean_extra_s"
+                )
+        elif self.kind == "uniform":
+            if max_s is None:
+                raise ValueError("PaceDwellDistribution with kind='uniform' requires max_s")
+            if mean_extra_s is not None:
+                raise ValueError(
+                    "PaceDwellDistribution with kind='uniform' does not accept mean_extra_s"
+                )
+        elif self.kind == "exponential":
+            if mean_extra_s is None:
+                raise ValueError(
+                    "PaceDwellDistribution with kind='exponential' requires mean_extra_s"
+                )
+
+    def sample(self, rng: np.random.Generator) -> float:
+        """Deterministically draw one dwell duration (s) >= min_s from rng."""
+        if self.kind == "fixed":
+            return self.min_s
+        if self.kind == "uniform":
+            assert self.max_s is not None
+            return float(rng.uniform(self.min_s, self.max_s))
+        assert self.mean_extra_s is not None
+        val = self.min_s + float(rng.exponential(self.mean_extra_s))
+        if self.max_s is not None:
+            return min(val, self.max_s)
+        return val
+
+
+@dataclass(frozen=True, slots=True)
+class PaceRegime:
+    """Discrete moving cruise speed regime with gait and optional dwell/band bounds."""
+
+    name: str
+    speed_mps: float
+    gait: Gait | None = None
+    min_dwell_s: float | None = None
+    max_dwell_s: float | None = None
+    mean_extra_dwell_s: float | None = None
+    bounds_mps: tuple[float, float] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("PaceRegime.name must be a non-empty string")
+        speed = _check_real_positive(self.speed_mps, "PaceRegime.speed_mps")
+        object.__setattr__(self, "speed_mps", speed)
+
+        resolved_gait: Gait = gait_for_speed(speed) if self.gait is None else self.gait
+        if resolved_gait not in _MOVING_GAITS:
+            raise ValueError(
+                f"PaceRegime.gait must be a moving gait in {sorted(_MOVING_GAITS)}, got {resolved_gait!r}"
+            )
+        object.__setattr__(self, "gait", resolved_gait)
+
+        min_dwell: float | None = None
+        if self.min_dwell_s is not None:
+            min_dwell = _check_real_positive(self.min_dwell_s, "PaceRegime.min_dwell_s")
+        object.__setattr__(self, "min_dwell_s", min_dwell)
+
+        max_dwell: float | None = None
+        if self.max_dwell_s is not None:
+            max_dwell = _check_real_positive(self.max_dwell_s, "PaceRegime.max_dwell_s")
+        object.__setattr__(self, "max_dwell_s", max_dwell)
+
+        if min_dwell is not None and max_dwell is not None and max_dwell < min_dwell:
+            raise ValueError(
+                f"PaceRegime.max_dwell_s ({max_dwell}) must be >= min_dwell_s ({min_dwell})"
+            )
+
+        mean_extra: float | None = None
+        if self.mean_extra_dwell_s is not None:
+            mean_extra = _check_real_positive(
+                self.mean_extra_dwell_s, "PaceRegime.mean_extra_dwell_s"
+            )
+        object.__setattr__(self, "mean_extra_dwell_s", mean_extra)
+
+        if self.bounds_mps is not None:
+            if (
+                isinstance(self.bounds_mps, (str, bytes))
+                or not isinstance(self.bounds_mps, Sequence)
+                or len(self.bounds_mps) != 2
+            ):
+                raise ValueError("PaceRegime.bounds_mps must be a 2-tuple (lo, hi)")
+            lo = _check_real_positive(self.bounds_mps[0], "PaceRegime.bounds_mps[0]")
+            hi = _check_real_positive(self.bounds_mps[1], "PaceRegime.bounds_mps[1]")
+            if lo > hi:
+                raise ValueError(f"PaceRegime.bounds_mps ({lo}, {hi}) requires lo <= hi")
+            if not (lo <= speed <= hi):
+                raise ValueError(
+                    f"PaceRegime.speed_mps ({speed}) must lie within bounds_mps ({lo}, {hi})"
+                )
+            object.__setattr__(self, "bounds_mps", (lo, hi))
+
+
+@dataclass(frozen=True, slots=True)
+class PacePolicy:
+    """Caller-configurable probabilistic semi-Markov pace policy for PaceAwareMind."""
+
+    regimes: tuple[PaceRegime, ...]
+    dwell: PaceDwellDistribution = field(
+        default_factory=lambda: PaceDwellDistribution(kind="fixed", min_s=3.0)
+    )
+    initial_weights: Mapping[str, float] | None = None
+    transition_matrix: Mapping[str, Mapping[str, float]] | None = None
+    eta_bias_strength: float = 1.5
+    urgency_override: bool = True
+    pace_budget_seconds: Mapping[str, float] | None = None
+    sustained_seconds: float = 0.0
+    post_midpoint_change_s: float | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.regimes, (str, bytes)) or not isinstance(self.regimes, Sequence):
+            raise ValueError("PacePolicy.regimes must be a non-empty sequence of PaceRegime")
+        regimes = tuple(self.regimes)
+        if not regimes:
+            raise ValueError("PacePolicy.regimes must contain at least one PaceRegime")
+        seen_names: set[str] = set()
+        for idx, reg in enumerate(regimes):
+            if not isinstance(reg, PaceRegime):
+                raise ValueError(
+                    f"PacePolicy.regimes[{idx}] must be a PaceRegime instance, got {type(reg).__name__}"
+                )
+            if reg.name in seen_names:
+                raise ValueError(f"Duplicate PaceRegime name in PacePolicy: {reg.name!r}")
+            seen_names.add(reg.name)
+        object.__setattr__(self, "regimes", regimes)
+
+        if not isinstance(self.dwell, PaceDwellDistribution):
+            raise ValueError("PacePolicy.dwell must be a PaceDwellDistribution instance")
+
+        # Validate effective per-regime dwell distributions eagerly before stepping.
+        for reg in regimes:
+            self.effective_dwell(reg)
+
+        if self.initial_weights is not None:
+            if not isinstance(self.initial_weights, Mapping):
+                raise ValueError("PacePolicy.initial_weights must be a mapping or None")
+            norm_init = self._validate_weight_row(
+                self.initial_weights, seen_names, "PacePolicy.initial_weights"
+            )
+            object.__setattr__(self, "initial_weights", MappingProxyType(norm_init))
+
+        if self.transition_matrix is not None:
+            if not isinstance(self.transition_matrix, Mapping):
+                raise ValueError("PacePolicy.transition_matrix must be a mapping or None")
+            norm_matrix: dict[str, Mapping[str, float]] = {}
+            for src_name, row in self.transition_matrix.items():
+                if not isinstance(src_name, str) or src_name not in seen_names:
+                    raise ValueError(
+                        f"PacePolicy.transition_matrix references unknown source regime {src_name!r}"
+                    )
+                if not isinstance(row, Mapping):
+                    raise ValueError(
+                        f"PacePolicy.transition_matrix[{src_name!r}] must be a mapping"
+                    )
+                norm_row = self._validate_weight_row(
+                    row, seen_names, f"PacePolicy.transition_matrix[{src_name!r}]"
+                )
+                norm_matrix[src_name] = MappingProxyType(norm_row)
+            object.__setattr__(self, "transition_matrix", MappingProxyType(norm_matrix))
+
+        eta_bias = _check_real_nonnegative(self.eta_bias_strength, "PacePolicy.eta_bias_strength")
+        object.__setattr__(self, "eta_bias_strength", eta_bias)
+
+        if not isinstance(self.urgency_override, bool):
+            raise ValueError("PacePolicy.urgency_override must be a bool")
+
+        if self.pace_budget_seconds is not None:
+            if not isinstance(self.pace_budget_seconds, Mapping):
+                raise ValueError("PacePolicy.pace_budget_seconds must be a mapping or None")
+            norm_budget: dict[str, float] = {}
+            for name, seconds in self.pace_budget_seconds.items():
+                if not isinstance(name, str) or name not in seen_names:
+                    raise ValueError(
+                        f"PacePolicy.pace_budget_seconds references unknown regime {name!r}"
+                    )
+                norm_budget[name] = _check_real_nonnegative(
+                    seconds, f"PacePolicy.pace_budget_seconds[{name!r}]"
+                )
+            object.__setattr__(self, "pace_budget_seconds", MappingProxyType(norm_budget))
+
+        sustained = _check_real_nonnegative(self.sustained_seconds, "PacePolicy.sustained_seconds")
+        object.__setattr__(self, "sustained_seconds", sustained)
+
+        if self.post_midpoint_change_s is not None:
+            post_mid = _check_real_nonnegative(
+                self.post_midpoint_change_s, "PacePolicy.post_midpoint_change_s"
+            )
+            object.__setattr__(self, "post_midpoint_change_s", post_mid)
+
+    @staticmethod
+    def _validate_weight_row(
+        weights: Mapping[str, float],
+        valid_names: set[str],
+        label: str,
+    ) -> dict[str, float]:
+        norm: dict[str, float] = {}
+        total = 0.0
+        for name, raw_weight in weights.items():
+            if not isinstance(name, str) or name not in valid_names:
+                raise ValueError(f"{label} references unknown regime {name!r}")
+            w = _check_real_nonnegative(raw_weight, f"{label}[{name!r}]")
+            norm[name] = w
+            total += w
+        if total <= 0.0:
+            raise ValueError(f"{label} must have a strictly positive sum of weights")
+        return norm
+
+    def regime_by_name(self, name: str) -> PaceRegime:
+        """Look up a PaceRegime by its unique name."""
+        for reg in self.regimes:
+            if reg.name == name:
+                return reg
+        raise KeyError(f"Unknown pace regime: {name!r}")
+
+    def effective_dwell(self, regime: PaceRegime | str) -> PaceDwellDistribution:
+        """Resolve the effective PaceDwellDistribution for a regime including per-regime overrides."""
+        reg = self.regime_by_name(regime) if isinstance(regime, str) else regime
+        eff_min = reg.min_dwell_s if reg.min_dwell_s is not None else self.dwell.min_s
+        if self.dwell.kind == "fixed" and reg.max_dwell_s is None:
+            eff_max = None
+        else:
+            eff_max = reg.max_dwell_s if reg.max_dwell_s is not None else self.dwell.max_s
+        eff_extra = (
+            reg.mean_extra_dwell_s
+            if reg.mean_extra_dwell_s is not None
+            else self.dwell.mean_extra_s
+        )
+        return PaceDwellDistribution(
+            kind=self.dwell.kind,
+            min_s=eff_min,
+            max_s=eff_max,
+            mean_extra_s=eff_extra,
+        )
+
+    def action_tag_for(self, regime_name: str) -> str:
+        """Return the deterministic unique `move_pace_<slug>` action tag for a regime."""
+        used: set[str] = set()
+        for reg in self.regimes:
+            base = _pace_regime_slug(reg.name)
+            slug = base
+            suffix = 2
+            while slug in used:
+                slug = f"{base}_{suffix}"
+                suffix += 1
+            used.add(slug)
+            if reg.name == regime_name:
+                return f"move_pace_{slug}"
+        raise KeyError(f"Unknown pace regime: {regime_name!r}")

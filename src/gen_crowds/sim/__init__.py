@@ -1,6 +1,13 @@
 """Public Stage 1 autonomous crowd simulation API."""
 
-from .mind import CompanionMind, GoalQueueMind, Mind, MindState, UtilityRoamMind
+from .mind import (
+    CompanionMind,
+    GoalQueueMind,
+    Mind,
+    MindState,
+    PaceAwareMind,
+    UtilityRoamMind,
+)
 from .observation import BottleneckObs, NeighborObs, Observation, PeerObs, PlaceObs, PortalObs
 from .portal_arbitration import (
     DeterministicPortalArbiter,
@@ -19,6 +26,7 @@ from .types import (
     AvatarProfile,
     AvatarSpec,
     BehaviorMode,
+    DwellDistributionKind,
     FollowWaypoints,
     Gait,
     Goal,
@@ -26,10 +34,14 @@ from .types import (
     GoToPoint,
     Hold,
     MindDecision,
+    PaceDwellDistribution,
+    PacePolicy,
+    PaceRegime,
     Persona,
     RoamPlaces,
     SimConfig,
     SteeringBackend,
+    gait_for_speed,
 )
 
 __all__ = [
@@ -43,6 +55,7 @@ __all__ = [
     "ClosestPairRecord",
     "CompanionMind",
     "DeterministicPortalArbiter",
+    "DwellDistributionKind",
     "FollowWaypoints",
     "Gait",
     "Goal",
@@ -55,6 +68,10 @@ __all__ = [
     "MindState",
     "NeighborObs",
     "Observation",
+    "PaceAwareMind",
+    "PaceDwellDistribution",
+    "PacePolicy",
+    "PaceRegime",
     "PassthroughPortalArbiter",
     "PeerObs",
     "Persona",
@@ -69,4 +86,5 @@ __all__ = [
     "SteeringBackend",
     "StepSnapshot",
     "UtilityRoamMind",
+    "gait_for_speed",
 ]

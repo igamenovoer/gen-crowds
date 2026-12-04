@@ -15,6 +15,7 @@ from gen_crowds.compile import (
     MotionBackendCapabilities,
     coalesce_behavior_spans,
     compile_crowd_episode,
+    crowd_episode_to_payload,
     fair_crowd_trajectories,
     load_crowd_episode,
     save_crowd_episode,
@@ -594,6 +595,450 @@ class ConstraintsWindowingAndEpisodeTests(unittest.TestCase):
                 load_crowd_episode(tampered)
             loaded_tampered = load_crowd_episode(tampered, verify_fingerprint=False)
             self.assertNotEqual(loaded_tampered.fingerprint, ep1.fingerprint)
+
+    def test_compiler_config_split_windows_on_pace_change_validation_and_fingerprint_parity(
+        self,
+    ) -> None:
+        default_cfg = CompilerConfig()
+        false_cfg = CompilerConfig(split_windows_on_pace_change=False)
+        true_cfg = CompilerConfig(split_windows_on_pace_change=True)
+
+        self.assertFalse(default_cfg.split_windows_on_pace_change)
+        self.assertNotIn("split_windows_on_pace_change", default_cfg.to_dict())
+        self.assertEqual(default_cfg.to_dict(), false_cfg.to_dict())
+        self.assertIs(true_cfg.to_dict()["split_windows_on_pace_change"], True)
+
+        self.assertEqual(CompilerConfig.from_dict(default_cfg.to_dict()), default_cfg)
+        self.assertEqual(
+            CompilerConfig.from_dict({**default_cfg.to_dict(), "split_windows_on_pace_change": False}),
+            default_cfg,
+        )
+        self.assertEqual(CompilerConfig.from_dict(true_cfg.to_dict()), true_cfg)
+
+        for bad in (1, 0, "true", None):
+            with self.assertRaisesRegex(ValueError, "split_windows_on_pace_change"):
+                CompilerConfig(split_windows_on_pace_change=bad)  # type: ignore[arg-type]
+            with self.assertRaisesRegex(ValueError, "split_windows_on_pace_change"):
+                CompilerConfig.from_dict({"split_windows_on_pace_change": bad})
+
+        outer = [(0.0, 0.0), (30.0, 0.0), (30.0, 10.0), (0.0, 10.0)]
+        scene = bake_from_polygons("corridor", outer, elevation_z=0.0).to_nav_scene()
+        dt = 0.1
+        n = 121
+        ts = np.arange(n, dtype=np.float64) * dt
+        xs = np.where(ts < 5.0, 2.0 + 0.7 * ts, 5.5 + 1.8 * (ts - 5.0))
+        pos = np.column_stack([xs, np.full(n, 5.0), np.zeros(n)])
+        spans = (
+            BehaviorSpan(0.0, 5.0, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(5.0, 12.0, "move", "jog", "move_pace_fast"),
+        )
+        _, trace = _make_trace_from_positions(
+            scene, {"a1": pos}, {"a1": spans}, dt_s=dt, surface_id="corridor"
+        )
+        caps = MotionBackendCapabilities(
+            max_window_duration_s=10.0,
+            min_window_duration_s=2.0,
+            continuation_mode="overlap_blend",
+            overlap_duration_s=0.5,
+        )
+
+        ep_default = compile_crowd_episode(scene, trace, capabilities=caps)
+        ep_explicit_false = compile_crowd_episode(
+            scene, trace, capabilities=caps, config=false_cfg
+        )
+        ep_enabled = compile_crowd_episode(scene, trace, capabilities=caps, config=true_cfg)
+
+        self.assertEqual(ep_default.fingerprint, ep_explicit_false.fingerprint)
+        self.assertNotEqual(ep_default.fingerprint, ep_enabled.fingerprint)
+        self.assertNotIn("split_windows_on_pace_change", crowd_episode_to_payload(ep_default)["config"])
+        self.assertIs(
+            crowd_episode_to_payload(ep_enabled)["config"]["split_windows_on_pace_change"], True
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = save_crowd_episode(ep_default, Path(tmp) / "legacy.json")
+            legacy_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+            self.assertNotIn("split_windows_on_pace_change", legacy_raw["config"])
+            reloaded_legacy = load_crowd_episode(legacy_path, verify_fingerprint=True)
+            self.assertFalse(reloaded_legacy.config.split_windows_on_pace_change)
+            self.assertEqual(reloaded_legacy.fingerprint, ep_default.fingerprint)
+
+            enabled_path = save_crowd_episode(ep_enabled, Path(tmp) / "enabled.json")
+            enabled_raw = json.loads(enabled_path.read_text(encoding="utf-8"))
+            self.assertIs(enabled_raw["config"]["split_windows_on_pace_change"], True)
+            reloaded_enabled = load_crowd_episode(enabled_path, verify_fingerprint=True)
+            self.assertTrue(reloaded_enabled.config.split_windows_on_pace_change)
+            self.assertEqual(reloaded_enabled.fingerprint, ep_enabled.fingerprint)
+
+    def test_windowing_pace_change_splitting_default_parity_and_multi_regime_cuts(self) -> None:
+        outer = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (0.0, 10.0)]
+        scene = bake_from_polygons("corridor", outer, elevation_z=0.0).to_nav_scene()
+        dt = 0.1
+        n = 161
+        ts = np.arange(n, dtype=np.float64) * dt
+        xs = np.empty(n, dtype=np.float64)
+        for i, t in enumerate(ts):
+            if t < 4.0:
+                xs[i] = 2.0 + 0.7 * t
+            elif t < 8.0:
+                xs[i] = 4.8 + 1.1 * (t - 4.0)
+            elif t < 12.0:
+                xs[i] = 9.2 + 1.5 * (t - 8.0)
+            else:
+                xs[i] = 15.2 + 1.9 * (t - 12.0)
+        pos = np.column_stack([xs, np.full(n, 5.0), np.zeros(n)])
+        multi_spans = (
+            BehaviorSpan(0.0, 4.0, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(4.0, 8.0, "move", "walk", "move_pace_ordinary"),
+            BehaviorSpan(8.0, 12.0, "move", "brisk_walk", "move_pace_brisk"),
+            BehaviorSpan(12.0, 16.0, "move", "jog", "move_pace_fast"),
+        )
+        single_span = (BehaviorSpan(0.0, 16.0, "move", "walk", "move_pace_ordinary"),)
+        _, trace_multi = _make_trace_from_positions(
+            scene, {"a1": pos}, {"a1": multi_spans}, dt_s=dt, surface_id="corridor"
+        )
+        _, trace_single = _make_trace_from_positions(
+            scene, {"a1": pos}, {"a1": single_span}, dt_s=dt, surface_id="corridor"
+        )
+        caps = MotionBackendCapabilities(
+            max_window_duration_s=10.0,
+            min_window_duration_s=2.0,
+            continuation_mode="overlap_blend",
+            overlap_duration_s=0.5,
+        )
+
+        # Default config preserves exact existing window boundaries (identical to single-span trace).
+        ep_default = compile_crowd_episode(scene, trace_multi, capabilities=caps)
+        ep_baseline = compile_crowd_episode(scene, trace_single, capabilities=caps)
+        wins_default = ep_default.avatars["a1"].windows
+        wins_baseline = ep_baseline.avatars["a1"].windows
+        self.assertEqual(
+            [(w.start_frame, w.end_frame) for w in wins_default],
+            [(w.start_frame, w.end_frame) for w in wins_baseline],
+        )
+        self.assertEqual(len(wins_default), 2)
+
+        # Opt-in pace splitting places overlap_walk seams at 4.0, 8.0, and 12.0 s.
+        ep_split = compile_crowd_episode(
+            scene,
+            trace_multi,
+            capabilities=caps,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        wins_split = ep_split.avatars["a1"].windows
+        self.assertEqual(len(wins_split), 4)
+        self.assertEqual(ep_split.audit.overlap_seam_count, 3)
+        self.assertEqual(ep_split.audit.stationary_seam_count, 0)
+        expected_ranges = [(0.0, 4.0), (3.5, 8.0), (7.5, 12.0), (11.5, 16.0)]
+        for idx, (win, (exp_t0, exp_t1)) in enumerate(
+            zip(wins_split, expected_ranges, strict=True)
+        ):
+            self.assertAlmostEqual(win.t_start_s, exp_t0, places=6)
+            self.assertAlmostEqual(win.t_end_s, exp_t1, places=6)
+            self.assertGreaterEqual(win.duration_s, 2.0 - 1e-6)
+            self.assertLessEqual(win.duration_s, 10.0 + 1e-6)
+            self.assertEqual(win.constraints[0].frame_index, 0)
+            self.assertEqual(win.constraints[-1].frame_index, win.num_frames - 1)
+            if idx < len(wins_split) - 1:
+                assert win.exit_seam is not None
+                self.assertEqual(win.exit_seam.kind, "overlap_walk")
+                self.assertAlmostEqual(win.exit_seam.time_s, exp_t1, places=6)
+                self.assertAlmostEqual(win.exit_seam.overlap_s, 0.5, places=6)
+                self.assertFalse(win.exit_seam.requires_pose_continuation)
+                self.assertEqual(wins_split[idx + 1].entry_seam, win.exit_seam)
+
+        # Episode shorter than max_window_duration_s still splits at eligible pace transitions when enabled.
+        n_short = 91
+        ts_short = np.arange(n_short, dtype=np.float64) * dt
+        xs_short = np.where(ts_short < 4.5, 2.0 + 0.7 * ts_short, 5.15 + 1.8 * (ts_short - 4.5))
+        pos_short = np.column_stack([xs_short, np.full(n_short, 5.0), np.zeros(n_short)])
+        spans_short = (
+            BehaviorSpan(0.0, 4.5, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(4.5, 9.0, "move", "jog", "move_pace_fast"),
+        )
+        _, trace_short = _make_trace_from_positions(
+            scene, {"a1": pos_short}, {"a1": spans_short}, dt_s=dt, surface_id="corridor"
+        )
+        ep_short_default = compile_crowd_episode(scene, trace_short, capabilities=caps)
+        self.assertEqual(len(ep_short_default.avatars["a1"].windows), 1)
+
+        ep_short_split = compile_crowd_episode(
+            scene,
+            trace_short,
+            capabilities=caps,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        wins_short = ep_short_split.avatars["a1"].windows
+        self.assertEqual(len(wins_short), 2)
+        self.assertAlmostEqual(wins_short[0].t_start_s, 0.0, places=6)
+        self.assertAlmostEqual(wins_short[0].t_end_s, 4.5, places=6)
+        self.assertAlmostEqual(wins_short[1].t_start_s, 4.0, places=6)
+        self.assertAlmostEqual(wins_short[1].t_end_s, 9.0, places=6)
+        assert wins_short[0].exit_seam is not None
+        self.assertEqual(wins_short[0].exit_seam.kind, "overlap_walk")
+        self.assertAlmostEqual(wins_short[0].exit_seam.overlap_s, 0.5, places=6)
+
+        # seed_keyframe continuation sets requires_pose_continuation=True and respects zero overlap.
+        caps_seed = MotionBackendCapabilities(
+            max_window_duration_s=10.0,
+            min_window_duration_s=2.0,
+            continuation_mode="seed_keyframe",
+            overlap_duration_s=0.0,
+        )
+        ep_seed = compile_crowd_episode(
+            scene,
+            trace_short,
+            capabilities=caps_seed,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        wins_seed = ep_seed.avatars["a1"].windows
+        self.assertEqual(len(wins_seed), 2)
+        assert wins_seed[0].exit_seam is not None
+        self.assertEqual(wins_seed[0].exit_seam.kind, "overlap_walk")
+        self.assertTrue(wins_seed[0].exit_seam.requires_pose_continuation)
+        self.assertAlmostEqual(wins_seed[0].exit_seam.overlap_s, 0.0, places=6)
+        self.assertEqual([a.gait for a in wins_seed[0].acts], ["stroll"])
+        self.assertEqual([a.gait for a in wins_seed[1].acts], ["jog"])
+
+    def test_windowing_pace_change_splits_same_gait_distinct_move_pace_tags(self) -> None:
+        outer = [(0.0, 0.0), (35.0, 0.0), (35.0, 10.0), (0.0, 10.0)]
+        scene = bake_from_polygons("corridor", outer, elevation_z=0.0).to_nav_scene()
+        dt = 0.1
+        n = 151
+        ts = np.arange(n, dtype=np.float64) * dt
+        pos = np.column_stack([2.0 + 1.1 * ts, np.full(n, 5.0), np.zeros(n)])
+        spans = (
+            BehaviorSpan(0.0, 5.0, "move", "walk", "move_pace_easy_walk"),
+            BehaviorSpan(5.0, 10.0, "move", "walk", "move_pace_steady_walk"),
+            BehaviorSpan(10.0, 15.0, "move", "walk", "move_pace_power_walk"),
+        )
+        _, trace = _make_trace_from_positions(
+            scene, {"a1": pos}, {"a1": spans}, dt_s=dt, surface_id="corridor"
+        )
+        caps = MotionBackendCapabilities(
+            max_window_duration_s=10.0,
+            min_window_duration_s=2.0,
+            continuation_mode="overlap_blend",
+            overlap_duration_s=0.5,
+        )
+        ep = compile_crowd_episode(
+            scene,
+            trace,
+            capabilities=caps,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        av = ep.avatars["a1"]
+        self.assertEqual(
+            [a.action_tag for a in av.acts],
+            ["move_pace_easy_walk", "move_pace_steady_walk", "move_pace_power_walk"],
+        )
+        self.assertTrue(all(a.gait == "walk" for a in av.acts))
+        self.assertEqual(len(av.windows), 3)
+        self.assertEqual(
+            [(round(w.t_start_s, 3), round(w.t_end_s, 3)) for w in av.windows],
+            [(0.0, 5.0), (4.5, 10.0), (9.5, 15.0)],
+        )
+        for win in av.windows[:-1]:
+            assert win.exit_seam is not None
+            self.assertEqual(win.exit_seam.kind, "overlap_walk")
+            self.assertAlmostEqual(win.exit_seam.overlap_s, 0.5, places=6)
+
+    def test_windowing_pace_change_precedence_over_hold_portal_exclusion_and_bounds(self) -> None:
+        outer = [(0.0, 0.0), (35.0, 0.0), (35.0, 10.0), (0.0, 10.0)]
+        scene = bake_from_polygons("corridor", outer, elevation_z=0.0).to_nav_scene()
+        dt = 0.1
+
+        # Case A: Moving pace transition at 4.0 s precedes a later stationary hold at [8.0, 11.0].
+        n_a = 181
+        ts_a = np.arange(n_a, dtype=np.float64) * dt
+        xs_a = np.empty(n_a, dtype=np.float64)
+        for i, t in enumerate(ts_a):
+            if t < 4.0:
+                xs_a[i] = 2.0 + 0.7 * t
+            elif t < 8.0:
+                xs_a[i] = 4.8 + 1.8 * (t - 4.0)
+            elif t <= 11.0:
+                xs_a[i] = 12.0
+            else:
+                xs_a[i] = 12.0 + 1.1 * (t - 11.0)
+        pos_a = np.column_stack([xs_a, np.full(n_a, 5.0), np.zeros(n_a)])
+        spans_a = (
+            BehaviorSpan(0.0, 4.0, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(4.0, 8.0, "move", "jog", "move_pace_fast"),
+            BehaviorSpan(
+                8.0,
+                11.0,
+                "interact",
+                "stand",
+                "pause_interact",
+                gaze_target_xyz=(12.0, 8.0, 1.5),
+            ),
+            BehaviorSpan(11.0, 18.0, "move", "walk", "move_pace_ordinary"),
+        )
+        _, trace_a = _make_trace_from_positions(
+            scene, {"a1": pos_a}, {"a1": spans_a}, dt_s=dt, surface_id="corridor"
+        )
+        caps = MotionBackendCapabilities(
+            max_window_duration_s=10.0,
+            min_window_duration_s=2.0,
+            continuation_mode="overlap_blend",
+            overlap_duration_s=0.5,
+        )
+
+        ep_a_default = compile_crowd_episode(scene, trace_a, capabilities=caps)
+        wins_a_default = ep_a_default.avatars["a1"].windows
+        self.assertEqual(len(wins_a_default), 2)
+        assert wins_a_default[0].exit_seam is not None
+        self.assertEqual(wins_a_default[0].exit_seam.kind, "stationary_hold")
+        self.assertGreaterEqual(wins_a_default[0].exit_seam.time_s, 8.0)
+
+        ep_a_split = compile_crowd_episode(
+            scene,
+            trace_a,
+            capabilities=caps,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        wins_a_split = ep_a_split.avatars["a1"].windows
+        self.assertEqual(len(wins_a_split), 3)
+        assert wins_a_split[0].exit_seam is not None
+        assert wins_a_split[1].exit_seam is not None
+        self.assertEqual(wins_a_split[0].exit_seam.kind, "overlap_walk")
+        self.assertAlmostEqual(wins_a_split[0].exit_seam.time_s, 4.0, places=6)
+        self.assertAlmostEqual(wins_a_split[0].exit_seam.overlap_s, 0.5, places=6)
+        self.assertEqual(wins_a_split[1].exit_seam.kind, "stationary_hold")
+        self.assertGreaterEqual(wins_a_split[1].exit_seam.time_s, 8.0)
+        self.assertLessEqual(wins_a_split[1].exit_seam.time_s, 11.0)
+        for win in wins_a_split:
+            self.assertGreaterEqual(win.duration_s, 2.0 - 1e-6)
+            self.assertLessEqual(win.duration_s, 10.0 + 1e-6)
+
+        # Case B: Active portals never receive pace-change seams, nor trigger spurious exit cuts.
+        n_b = 101
+        ts_b = np.arange(n_b, dtype=np.float64) * dt
+        pos_b = np.column_stack([2.0 + 1.1 * ts_b, np.full(n_b, 5.0), np.zeros(n_b)])
+        portal_ids_b = tuple("stair_0" if 35 <= i < 50 else None for i in range(n_b))
+        spans_b = (BehaviorSpan(0.0, 10.0, "move", "walk", "move_pace_ordinary"),)
+        _, trace_b = _make_trace_from_positions(
+            scene,
+            {"a1": pos_b},
+            {"a1": spans_b},
+            dt_s=dt,
+            surface_id="corridor",
+            portal_ids_by_id={"a1": portal_ids_b},
+        )
+        ep_b = compile_crowd_episode(
+            scene,
+            trace_b,
+            capabilities=caps,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        self.assertEqual(len(ep_b.avatars["a1"].windows), 1)
+
+        n_b2 = 141
+        ts_b2 = np.arange(n_b2, dtype=np.float64) * dt
+        pos_b2 = np.column_stack([2.0 + 1.1 * ts_b2, np.full(n_b2, 5.0), np.zeros(n_b2)])
+        portal_ids_b2 = tuple("stair_0" if 45 <= i <= 55 else None for i in range(n_b2))
+        spans_b2 = (
+            BehaviorSpan(0.0, 5.0, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(5.0, 14.0, "move", "jog", "move_pace_fast"),
+        )
+        _, trace_b2 = _make_trace_from_positions(
+            scene,
+            {"a1": pos_b2},
+            {"a1": spans_b2},
+            dt_s=dt,
+            surface_id="corridor",
+            portal_ids_by_id={"a1": portal_ids_b2},
+        )
+        ep_b2 = compile_crowd_episode(
+            scene,
+            trace_b2,
+            capabilities=caps,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        for win in ep_b2.avatars["a1"].windows:
+            self.assertGreaterEqual(win.duration_s, 2.0 - 1e-6)
+            self.assertLessEqual(win.duration_s, 10.0 + 1e-6)
+            if win.exit_seam is not None:
+                self.assertIsNone(portal_ids_b2[win.end_frame])
+                self.assertFalse(4.5 <= win.exit_seam.time_s <= 5.6)
+
+        # Case C: Transitions violating min_window_duration_s or remaining-tail guard are skipped.
+        n_c = 109
+        ts_c = np.arange(n_c, dtype=np.float64) * dt
+        pos_c = np.column_stack([2.0 + 1.1 * ts_c, np.full(n_c, 5.0), np.zeros(n_c)])
+        spans_c = (
+            BehaviorSpan(0.0, 2.0, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(2.0, 9.0, "move", "walk", "move_pace_ordinary"),
+            BehaviorSpan(9.0, 10.8, "move", "jog", "move_pace_fast"),
+        )
+        _, trace_c = _make_trace_from_positions(
+            scene, {"a1": pos_c}, {"a1": spans_c}, dt_s=dt, surface_id="corridor"
+        )
+        caps_c = MotionBackendCapabilities(
+            max_window_duration_s=10.0,
+            min_window_duration_s=2.5,
+            min_act_duration_s=1.5,
+            continuation_mode="overlap_blend",
+            overlap_duration_s=0.5,
+        )
+        ep_c = compile_crowd_episode(
+            scene,
+            trace_c,
+            capabilities=caps_c,
+            config=CompilerConfig(split_windows_on_pace_change=True),
+        )
+        av_c = ep_c.avatars["a1"]
+        self.assertEqual(len(av_c.acts), 3)
+        self.assertEqual(len(av_c.windows), 2)
+        for win in av_c.windows:
+            self.assertGreaterEqual(win.duration_s, 2.5 - 1e-6)
+            self.assertLessEqual(win.duration_s, 10.0 + 1e-6)
+        assert av_c.windows[0].exit_seam is not None
+        self.assertNotAlmostEqual(av_c.windows[0].exit_seam.time_s, 2.0, places=3)
+        self.assertNotAlmostEqual(av_c.windows[0].exit_seam.time_s, 9.0, places=3)
+
+        # Case D: Overlap rounding onto min_window_duration_s (or unbounded max_window_duration_s
+        # with overlap >= min_window_duration_s) never re-cuts the same pace-transition frame.
+        n_d = 101
+        ts_d = np.arange(n_d, dtype=np.float64) * dt
+        xs_d = np.where(ts_d < 4.0, 2.0 + 0.7 * ts_d, 4.8 + 1.8 * (ts_d - 4.0))
+        pos_d = np.column_stack([xs_d, np.full(n_d, 5.0), np.zeros(n_d)])
+        spans_d = (
+            BehaviorSpan(0.0, 4.0, "move", "stroll", "move_pace_slow"),
+            BehaviorSpan(4.0, 10.0, "move", "jog", "move_pace_fast"),
+        )
+        _, trace_d = _make_trace_from_positions(
+            scene, {"a1": pos_d}, {"a1": spans_d}, dt_s=dt, surface_id="corridor"
+        )
+        for caps_d in (
+            MotionBackendCapabilities(
+                max_window_duration_s=10.0,
+                min_window_duration_s=2.0,
+                continuation_mode="overlap_blend",
+                overlap_duration_s=1.99,
+            ),
+            MotionBackendCapabilities(
+                max_window_duration_s=None,
+                min_window_duration_s=2.0,
+                continuation_mode="overlap_blend",
+                overlap_duration_s=2.0,
+            ),
+        ):
+            ep_d = compile_crowd_episode(
+                scene,
+                trace_d,
+                capabilities=caps_d,
+                config=CompilerConfig(split_windows_on_pace_change=True),
+            )
+            wins_d = ep_d.avatars["a1"].windows
+            self.assertEqual(len(wins_d), 2)
+            self.assertEqual((wins_d[0].start_frame, wins_d[0].end_frame), (0, 40))
+            self.assertEqual((wins_d[1].start_frame, wins_d[1].end_frame), (20, 100))
+            assert wins_d[0].exit_seam is not None
+            self.assertEqual(wins_d[0].exit_seam.kind, "overlap_walk")
+            self.assertAlmostEqual(wins_d[0].exit_seam.time_s, 4.0, places=6)
+            self.assertIsNone(wins_d[1].exit_seam)
 
 
 if __name__ == "__main__":

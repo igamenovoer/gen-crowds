@@ -233,122 +233,205 @@ def segment_avatar_windows(
             exit_seam=exit_seam,
         )
 
-    if max_win is None or total_dur <= max_win + 1e-9 or n <= 2:
+    if n <= 2:
+        return (_build_window(0, 0, n - 1, None, None),)
+    if not config.split_windows_on_pace_change and (
+        max_win is None or total_dur <= max_win + 1e-9
+    ):
         return (_build_window(0, 0, n - 1, None, None),)
 
+    def _overlap_walk_next_start(cut_frame: int, cur_start: int) -> tuple[int, float]:
+        cut_t = float(timestamps_s[cut_frame])
+        if overlap_s > 0.0:
+            next_start_target_t = cut_t - overlap_s
+            next_start_frame = _frame_index_nearest(
+                timestamps_s, next_start_target_t, cur_start + 1, cut_frame
+            )
+            # Ensure positive progress and actual overlap when possible.
+            if next_start_frame <= cur_start:
+                next_start_frame = cur_start + 1
+            actual_overlap_s = max(0.0, cut_t - float(timestamps_s[next_start_frame]))
+            return next_start_frame, actual_overlap_s
+        return cut_frame, 0.0
+
+    def _find_earliest_pace_transition_frame(
+        cur_start: int,
+        prev_cut_frame: int,
+        t_cur: float,
+        max_cut_frame: int,
+    ) -> int | None:
+        if len(acts) < 2:
+            return None
+        min_t = t_cur + min_win - 1e-9
+        max_t = (t_cur + max_win + 1e-9) if max_win is not None else (t_end_all + 1e-9)
+        earliest_frame: int | None = None
+        for i in range(len(acts) - 1):
+            act_a = acts[i]
+            act_b = acts[i + 1]
+            if act_a.mode != "move" or act_b.mode != "move":
+                continue
+            if act_a.gait == act_b.gait and act_a.action_tag == act_b.action_tag:
+                continue
+            if act_a.portal_id is not None or act_b.portal_id is not None:
+                continue
+            if abs(act_b.t_start_s - act_a.t_end_s) > 1e-6:
+                continue
+            boundary_t = float(act_b.t_start_s)
+            if boundary_t < min_t or boundary_t > max_t:
+                continue
+            cand_f = _frame_index_nearest(timestamps_s, boundary_t, cur_start + 1, max_cut_frame)
+            if cand_f <= cur_start or cand_f <= prev_cut_frame or cand_f >= n - 1:
+                continue
+            cand_t = float(timestamps_s[cand_f])
+            if cand_t < min_t or cand_t > max_t:
+                continue
+            if active_portal_ids[cand_f] is not None:
+                continue
+            if overlap_s > 0.0 and cand_t - overlap_s <= t_cur + 1e-9:
+                continue
+            if t_end_all - (cand_t - overlap_s) < min_win - 1e-9:
+                continue
+            next_start_frame, _ = _overlap_walk_next_start(cand_f, cur_start)
+            if next_start_frame <= cur_start:
+                continue
+            if t_end_all - float(timestamps_s[next_start_frame]) < min_win - 1e-9:
+                continue
+            if earliest_frame is None or cand_f < earliest_frame:
+                earliest_frame = cand_f
+        return earliest_frame
+
     # Precompute yaw-rate curvature proxy for selecting low-curvature overlap_walk seams.
-    yaw_rates = np.zeros(n, dtype=np.float64)
-    for t in range(1, n):
-        dt = max(float(timestamps_s[t] - timestamps_s[t - 1]), 1e-9)
-        yaw_rates[t] = abs(_wrap_angle_scalar(float(headings_rad[t] - headings_rad[t - 1]))) / dt
+    yaw_rates: NDArray[np.float64] | None = None
+    if max_win is not None and total_dur > max_win + 1e-9:
+        yaw_rates = np.zeros(n, dtype=np.float64)
+        for t in range(1, n):
+            dt = max(float(timestamps_s[t] - timestamps_s[t - 1]), 1e-9)
+            yaw_rates[t] = abs(_wrap_angle_scalar(float(headings_rad[t] - headings_rad[t - 1]))) / dt
 
     windows: list[MotionWindow] = []
     start_frame = 0
+    prev_cut_frame = 0
     prev_seam: WindowSeam | None = None
     win_idx = 0
 
     while True:
         t_cur = float(timestamps_s[start_frame])
         rem = t_end_all - t_cur
-        if rem <= max_win + 1e-9 or start_frame >= n - 1:
+        fits_in_window = max_win is None or rem <= max_win + 1e-9
+        if start_frame >= n - 1 or (fits_in_window and not config.split_windows_on_pace_change):
             windows.append(_build_window(win_idx, start_frame, n - 1, prev_seam, None))
             break
 
-        max_cut_frame = _frame_index_le(timestamps_s, t_cur + max_win, start_frame + 1)
-        min_cut_frame = _frame_index_nearest(
-            timestamps_s, t_cur + min_win, start_frame + 1, max_cut_frame
+        max_cut_frame = (
+            n - 1
+            if max_win is None
+            else _frame_index_le(timestamps_s, t_cur + max_win, start_frame + 1)
         )
 
-        # Pass 1: Search for a stationary hold seam inside [min_win, max_win].
-        best_stat_frame: int | None = None
-        best_stat_score = -math.inf
-        preferred_t = t_cur + 0.75 * max_win
-        for act in acts:
-            if act.mode not in _STATIONARY_SEAM_MODES:
-                continue
-            if act.duration_s + 1e-9 < config.min_stationary_seam_duration_s:
-                continue
-            pad = min(0.25 * act.duration_s, 0.5)
-            lo_t = max(act.t_start_s + pad, t_cur + min_win)
-            hi_t = min(act.t_end_s - pad, t_cur + max_win)
-            if t_end_all - hi_t < min_win and (t_end_all - min_win) >= lo_t:
-                hi_t = min(hi_t, t_end_all - min_win)
-            if lo_t > hi_t + 1e-9:
-                continue
-            act_mid = 0.5 * (act.t_start_s + act.t_end_s)
-            cand_t = min(max(act_mid, lo_t), hi_t)
-            cand_f = _frame_index_nearest(timestamps_s, cand_t, min_cut_frame, max_cut_frame)
-            if float(timestamps_s[cand_f]) - t_cur > max_win + 1e-9:
-                cand_f = max(min_cut_frame, cand_f - 1)
-            if cand_f <= start_frame or cand_f >= n - 1:
-                continue
-            # Prefer stationary holds with generous duration near 75% of max_win.
-            score = 2.0 * act.duration_s - abs(float(timestamps_s[cand_f]) - preferred_t)
-            if score > best_stat_score:
-                best_stat_score = score
-                best_stat_frame = cand_f
-
-        if best_stat_frame is not None:
-            cut_frame = best_stat_frame
-            seam = WindowSeam(
-                time_s=float(timestamps_s[cut_frame]),
-                kind="stationary_hold",
-                overlap_s=0.0,
-                requires_pose_continuation=req_pose,
+        best_pace_frame: int | None = None
+        if config.split_windows_on_pace_change:
+            best_pace_frame = _find_earliest_pace_transition_frame(
+                start_frame, prev_cut_frame, t_cur, max_cut_frame
             )
-            windows.append(_build_window(win_idx, start_frame, cut_frame, prev_seam, seam))
-            prev_seam = seam
-            start_frame = cut_frame
-            win_idx += 1
-            continue
 
-        # Pass 2: Fallback to overlap_walk seam at lowest curvature near max_win.
-        eff_ov = overlap_s
-        # Avoid leaving a tiny tail shorter than min_win when remaining duration fits in 2 windows.
-        ideal_cut_t = t_cur + max_win
-        if t_end_all - (ideal_cut_t - eff_ov) < min_win:
-            ideal_cut_t = max(t_cur + min_win, t_end_all - min_win + eff_ov)
-        search_lo_t = max(t_cur + min_win, ideal_cut_t - min(1.5, 0.2 * max_win))
-        search_hi_t = min(t_cur + max_win, ideal_cut_t)
-        search_lo_f = _frame_index_nearest(timestamps_s, search_lo_t, min_cut_frame, max_cut_frame)
-        search_hi_f = _frame_index_le(timestamps_s, search_hi_t, search_lo_f)
-        search_hi_f = min(search_hi_f, n - 2)
-
-        best_walk_frame = search_hi_f
-        best_walk_cost = math.inf
-        for f in range(search_lo_f, search_hi_f + 1):
-            # Penalize high curvature and portal/bottleneck cuts; favor near ideal_cut_t.
-            portal_pen = 5.0 if active_portal_ids[f] is not None else 0.0
-            bn_pen = 2.0 if bottleneck_ids[f] is not None else 0.0
-            dist_pen = 0.25 * abs(float(timestamps_s[f]) - ideal_cut_t)
-            cost = float(yaw_rates[f]) + portal_pen + bn_pen + dist_pen
-            if cost < best_walk_cost:
-                best_walk_cost = cost
-                best_walk_frame = f
-
-        cut_frame = max(start_frame + 1, min(best_walk_frame, n - 2))
-        cut_t = float(timestamps_s[cut_frame])
-        if eff_ov > 0.0:
-            next_start_target_t = cut_t - eff_ov
-            next_start_frame = _frame_index_nearest(
-                timestamps_s, next_start_target_t, start_frame + 1, cut_frame
-            )
-            # Ensure positive progress and actual overlap when possible.
-            if next_start_frame <= start_frame:
-                next_start_frame = start_frame + 1
-            actual_overlap_s = max(0.0, cut_t - float(timestamps_s[next_start_frame]))
+        if fits_in_window:
+            if best_pace_frame is None:
+                windows.append(_build_window(win_idx, start_frame, n - 1, prev_seam, None))
+                break
+            cut_frame = best_pace_frame
         else:
-            next_start_frame = cut_frame
-            actual_overlap_s = 0.0
+            assert max_win is not None
+            assert yaw_rates is not None
+            min_cut_frame = _frame_index_nearest(
+                timestamps_s, t_cur + min_win, start_frame + 1, max_cut_frame
+            )
 
+            # Pass 1: Search for a stationary hold seam inside [min_win, max_win].
+            best_stat_frame: int | None = None
+            best_stat_score = -math.inf
+            preferred_t = t_cur + 0.75 * max_win
+            for act in acts:
+                if act.mode not in _STATIONARY_SEAM_MODES:
+                    continue
+                if act.duration_s + 1e-9 < config.min_stationary_seam_duration_s:
+                    continue
+                pad = min(0.25 * act.duration_s, 0.5)
+                lo_t = max(act.t_start_s + pad, t_cur + min_win)
+                hi_t = min(act.t_end_s - pad, t_cur + max_win)
+                if t_end_all - hi_t < min_win and (t_end_all - min_win) >= lo_t:
+                    hi_t = min(hi_t, t_end_all - min_win)
+                if lo_t > hi_t + 1e-9:
+                    continue
+                act_mid = 0.5 * (act.t_start_s + act.t_end_s)
+                cand_t = min(max(act_mid, lo_t), hi_t)
+                cand_f = _frame_index_nearest(timestamps_s, cand_t, min_cut_frame, max_cut_frame)
+                if float(timestamps_s[cand_f]) - t_cur > max_win + 1e-9:
+                    cand_f = max(min_cut_frame, cand_f - 1)
+                if cand_f <= start_frame or cand_f >= n - 1:
+                    continue
+                # Prefer stationary holds with generous duration near 75% of max_win.
+                score = 2.0 * act.duration_s - abs(float(timestamps_s[cand_f]) - preferred_t)
+                if score > best_stat_score:
+                    best_stat_score = score
+                    best_stat_frame = cand_f
+
+            if best_pace_frame is not None and (
+                best_stat_frame is None or best_pace_frame < best_stat_frame
+            ):
+                cut_frame = best_pace_frame
+            elif best_stat_frame is not None:
+                cut_frame = best_stat_frame
+                seam = WindowSeam(
+                    time_s=float(timestamps_s[cut_frame]),
+                    kind="stationary_hold",
+                    overlap_s=0.0,
+                    requires_pose_continuation=req_pose,
+                )
+                windows.append(_build_window(win_idx, start_frame, cut_frame, prev_seam, seam))
+                prev_seam = seam
+                prev_cut_frame = cut_frame
+                start_frame = cut_frame
+                win_idx += 1
+                continue
+            else:
+                # Pass 2: Fallback to overlap_walk seam at lowest curvature near max_win.
+                eff_ov = overlap_s
+                # Avoid leaving a tiny tail shorter than min_win when remaining duration fits in 2 windows.
+                ideal_cut_t = t_cur + max_win
+                if t_end_all - (ideal_cut_t - eff_ov) < min_win:
+                    ideal_cut_t = max(t_cur + min_win, t_end_all - min_win + eff_ov)
+                search_lo_t = max(t_cur + min_win, ideal_cut_t - min(1.5, 0.2 * max_win))
+                search_hi_t = min(t_cur + max_win, ideal_cut_t)
+                search_lo_f = _frame_index_nearest(
+                    timestamps_s, search_lo_t, min_cut_frame, max_cut_frame
+                )
+                search_hi_f = _frame_index_le(timestamps_s, search_hi_t, search_lo_f)
+                search_hi_f = min(search_hi_f, n - 2)
+
+                best_walk_frame = search_hi_f
+                best_walk_cost = math.inf
+                for f in range(search_lo_f, search_hi_f + 1):
+                    # Penalize high curvature and portal/bottleneck cuts; favor near ideal_cut_t.
+                    portal_pen = 5.0 if active_portal_ids[f] is not None else 0.0
+                    bn_pen = 2.0 if bottleneck_ids[f] is not None else 0.0
+                    dist_pen = 0.25 * abs(float(timestamps_s[f]) - ideal_cut_t)
+                    cost = float(yaw_rates[f]) + portal_pen + bn_pen + dist_pen
+                    if cost < best_walk_cost:
+                        best_walk_cost = cost
+                        best_walk_frame = f
+
+                cut_frame = max(start_frame + 1, min(best_walk_frame, n - 2))
+
+        next_start_frame, actual_overlap_s = _overlap_walk_next_start(cut_frame, start_frame)
         seam = WindowSeam(
-            time_s=cut_t,
+            time_s=float(timestamps_s[cut_frame]),
             kind="overlap_walk",
             overlap_s=actual_overlap_s,
             requires_pose_continuation=req_pose,
         )
         windows.append(_build_window(win_idx, start_frame, cut_frame, prev_seam, seam))
         prev_seam = seam
+        prev_cut_frame = cut_frame
         start_frame = next_start_frame
         win_idx += 1
 

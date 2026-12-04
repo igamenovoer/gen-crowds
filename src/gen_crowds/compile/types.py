@@ -65,6 +65,7 @@ class CompilerConfig:
     default_height_m: float = 1.75
     default_role: str = "visitor"
     clearance_tolerance_m: float = 1e-3
+    split_windows_on_pace_change: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -143,9 +144,14 @@ class CompilerConfig:
             "clearance_tolerance_m",
             _require_nonnegative_float(self.clearance_tolerance_m, "clearance_tolerance_m"),
         )
+        if not isinstance(self.split_windows_on_pace_change, bool):
+            raise ValueError(
+                "split_windows_on_pace_change must be a bool, "
+                f"got {self.split_windows_on_pace_change!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "gaze_merge_tolerance_m": self.gaze_merge_tolerance_m,
             "fairing_sigma_s": self.fairing_sigma_s,
             "max_backoff_steps": int(self.max_backoff_steps),
@@ -164,6 +170,9 @@ class CompilerConfig:
             "default_role": self.default_role,
             "clearance_tolerance_m": self.clearance_tolerance_m,
         }
+        if self.split_windows_on_pace_change:
+            payload["split_windows_on_pace_change"] = True
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CompilerConfig:
@@ -187,6 +196,7 @@ class CompilerConfig:
             default_height_m=data.get("default_height_m", 1.75),
             default_role=data.get("default_role", "visitor"),
             clearance_tolerance_m=data.get("clearance_tolerance_m", 1e-3),
+            split_windows_on_pace_change=data.get("split_windows_on_pace_change", False),
         )
 
 

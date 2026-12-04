@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import math
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 import numpy as np
@@ -22,7 +23,11 @@ from .types import (
     GoToPoint,
     Hold,
     MindDecision,
+    PaceDwellDistribution,
+    PacePolicy,
+    PaceRegime,
     RoamPlaces,
+    gait_for_speed,
 )
 
 
@@ -55,16 +60,7 @@ def _distance_xy(a: tuple[float, float, float], b: tuple[float, float, float]) -
     return math.hypot(b[0] - a[0], b[1] - a[1])
 
 
-def _gait_for_speed(speed_mps: float) -> Gait:
-    if speed_mps <= 0.1:
-        return "stand"
-    if speed_mps < 0.9:
-        return "stroll"
-    if speed_mps < 1.3:
-        return "walk"
-    if speed_mps < 1.6:
-        return "brisk_walk"
-    return "jog"
+_gait_for_speed = gait_for_speed
 
 
 def _persona_speed(base_speed_mps: float, obs: Observation) -> float:
@@ -797,4 +793,354 @@ class CompanionMind:
             goal_id=f"companion-{self._leader_id}",
             gaze_target_xyz=None,
             interaction_peer_id=self._leader_id,
+        )
+
+
+_PACE_STATE_KEY = "_pace_aware_state"
+
+
+@dataclass
+class _PaceRuntimeState:
+    """Mutable per-avatar pace-regime and episode-wide budget tracking state."""
+
+    active_regime: str | None = None
+    regime_start_s: float = 0.0
+    min_dwell_until_s: float = 0.0
+    next_switch_s: float = 0.0
+    last_obs_time_s: float | None = None
+    budget_credited_s: dict[str, float] = field(default_factory=dict)
+    max_sustained_s: dict[str, float] = field(default_factory=dict)
+    current_band_run_regime: str | None = None
+    current_band_run_s: float = 0.0
+    last_committed_regime: str | None = None
+    post_midpoint_changed: bool = False
+
+
+class PaceAwareMind:
+    """Closed-loop semi-Markov pace-aware Mind composing over an inner goal-queue mind."""
+
+    def __init__(
+        self,
+        inner: Mind | Sequence[Goal],
+        policy: PacePolicy,
+        *,
+        leg_deadlines_s: Mapping[str, float] | None = None,
+    ) -> None:
+        if isinstance(inner, Mind):
+            self._inner: Mind = inner
+        elif isinstance(inner, Sequence) and not isinstance(inner, (str, bytes)):
+            self._inner = GoalQueueMind(inner)
+        else:
+            raise TypeError(
+                f"PaceAwareMind.inner must be a Mind or Sequence[Goal], got {type(inner).__name__}"
+            )
+        if not isinstance(policy, PacePolicy):
+            raise TypeError(
+                f"PaceAwareMind.policy must be a PacePolicy instance, got {type(policy).__name__}"
+            )
+        self._policy = policy
+
+        deadlines: dict[str, float] = {}
+        if leg_deadlines_s is not None:
+            if not isinstance(leg_deadlines_s, Mapping):
+                raise ValueError("PaceAwareMind.leg_deadlines_s must be a mapping or None")
+            for goal_id, deadline_s in leg_deadlines_s.items():
+                if not isinstance(goal_id, str) or not goal_id.strip():
+                    raise ValueError(
+                        f"PaceAwareMind.leg_deadlines_s key must be a non-empty string, got {goal_id!r}"
+                    )
+                if isinstance(deadline_s, bool):
+                    raise ValueError(
+                        f"PaceAwareMind.leg_deadlines_s[{goal_id!r}] must be non-negative and finite, got {deadline_s!r}"
+                    )
+                val = float(deadline_s)
+                if not math.isfinite(val) or val < 0.0:
+                    raise ValueError(
+                        f"PaceAwareMind.leg_deadlines_s[{goal_id!r}] must be non-negative and finite, got {deadline_s!r}"
+                    )
+                deadlines[goal_id] = val
+        self._leg_deadlines_s: Mapping[str, float] = MappingProxyType(deadlines)
+
+        self._regimes_by_name: dict[str, PaceRegime] = {
+            reg.name: reg for reg in policy.regimes
+        }
+        self._regime_index: dict[str, int] = {
+            reg.name: idx for idx, reg in enumerate(policy.regimes)
+        }
+        self._effective_dwells: dict[str, PaceDwellDistribution] = {
+            reg.name: policy.effective_dwell(reg) for reg in policy.regimes
+        }
+        self._action_tags: dict[str, str] = {
+            reg.name: policy.action_tag_for(reg.name) for reg in policy.regimes
+        }
+        self._max_regime_speed: float = max(reg.speed_mps for reg in policy.regimes)
+
+    @property
+    def inner(self) -> Mind:
+        return self._inner
+
+    @property
+    def policy(self) -> PacePolicy:
+        return self._policy
+
+    @property
+    def leg_deadlines_s(self) -> Mapping[str, float]:
+        return self._leg_deadlines_s
+
+    @property
+    def goals(self) -> tuple[Goal, ...]:
+        inner_goals = getattr(self._inner, "goals", ())
+        return tuple(inner_goals)
+
+    def _bind_scene(self, scene: NavScene) -> None:
+        if hasattr(self._inner, "_bind_scene"):
+            self._inner._bind_scene(scene)  # type: ignore[attr-defined]
+
+    def _runtime_state(self, state: MindState) -> _PaceRuntimeState:
+        existing = state.custom.get(_PACE_STATE_KEY)
+        if isinstance(existing, _PaceRuntimeState):
+            return existing
+        rt = _PaceRuntimeState()
+        state.custom[_PACE_STATE_KEY] = rt
+        return rt
+
+    def _deadline_for(self, goal_id: str | None) -> float | None:
+        if goal_id is None or not self._leg_deadlines_s:
+            return None
+        deadline = self._leg_deadlines_s.get(goal_id)
+        if deadline is not None:
+            return deadline
+        if "-wp-" in goal_id:
+            return self._leg_deadlines_s.get(goal_id.split("-wp-", 1)[0])
+        return None
+
+    def _credit_elapsed_time(self, obs: Observation, rt: _PaceRuntimeState) -> None:
+        if rt.last_obs_time_s is None:
+            return
+        dt = obs.time_s - rt.last_obs_time_s
+        if dt <= 0.0 or rt.active_regime is None:
+            return
+        regime = self._regimes_by_name[rt.active_regime]
+        if regime.bounds_mps is not None:
+            lo, hi = regime.bounds_mps
+            in_band = (lo - 1e-6) <= obs.speed_mps <= (hi + 1e-6)
+        else:
+            in_band = True
+        if in_band:
+            rt.budget_credited_s[regime.name] = rt.budget_credited_s.get(regime.name, 0.0) + dt
+            if rt.current_band_run_regime == regime.name:
+                rt.current_band_run_s += dt
+            else:
+                rt.current_band_run_regime = regime.name
+                rt.current_band_run_s = dt
+            prev_max = rt.max_sustained_s.get(regime.name, 0.0)
+            if rt.current_band_run_s > prev_max:
+                rt.max_sustained_s[regime.name] = rt.current_band_run_s
+        else:
+            rt.current_band_run_regime = None
+            rt.current_band_run_s = 0.0
+
+    def _is_urgent_switch_needed(
+        self,
+        obs: Observation,
+        decision: MindDecision,
+        rt: _PaceRuntimeState,
+    ) -> bool:
+        if not self._policy.urgency_override or rt.active_regime is None:
+            return False
+        if obs.time_s < rt.min_dwell_until_s - 1e-9:
+            return False
+        t_deadline = self._deadline_for(decision.goal_id)
+        if t_deadline is None or decision.target_xyz is None:
+            return False
+        current = self._regimes_by_name[rt.active_regime]
+        if current.speed_mps >= self._max_regime_speed - 1e-12:
+            return False
+        d_rem = _distance_xy(obs.position_xyz, decision.target_xyz)
+        t_rem = max(t_deadline - obs.time_s, 0.0)
+        return (d_rem / current.speed_mps) > 1.15 * t_rem
+
+    def _sample_regime(
+        self,
+        obs: Observation,
+        decision: MindDecision,
+        state: MindState,
+        rt: _PaceRuntimeState,
+        *,
+        is_leg_entry: bool,
+    ) -> PaceRegime:
+        policy = self._policy
+        regimes = policy.regimes
+
+        if is_leg_entry or rt.active_regime is None:
+            if policy.initial_weights is not None:
+                base_weights = [policy.initial_weights.get(r.name, 0.0) for r in regimes]
+            else:
+                base_weights = [1.0 for _ in regimes]
+        elif (
+            policy.transition_matrix is not None
+            and rt.active_regime in policy.transition_matrix
+        ):
+            row = policy.transition_matrix[rt.active_regime]
+            base_weights = [row.get(r.name, 0.0) for r in regimes]
+        elif policy.initial_weights is not None:
+            base_weights = [policy.initial_weights.get(r.name, 0.0) for r in regimes]
+        else:
+            base_weights = [1.0 for _ in regimes]
+
+        t_deadline = self._deadline_for(decision.goal_id)
+        d_rem = (
+            _distance_xy(obs.position_xyz, decision.target_xyz)
+            if decision.target_xyz is not None
+            else None
+        )
+
+        feasible_mask = [True] * len(regimes)
+        urgency_filtered = False
+        if policy.urgency_override and t_deadline is not None and d_rem is not None:
+            t_rem_urg = max(t_deadline - obs.time_s, 0.0)
+            for i, reg in enumerate(regimes):
+                if (
+                    reg.speed_mps < self._max_regime_speed - 1e-12
+                    and (d_rem / reg.speed_mps) > 1.15 * t_rem_urg
+                ):
+                    feasible_mask[i] = False
+                    urgency_filtered = True
+
+        v_needed: float | None = None
+        if t_deadline is not None and d_rem is not None:
+            v_needed = max(d_rem, 0.1) / max(t_deadline - obs.time_s, 0.5)
+
+        modulated: list[float] = []
+        for i, reg in enumerate(regimes):
+            w = base_weights[i] if feasible_mask[i] else 0.0
+            if w > 0.0 and policy.eta_bias_strength > 0.0:
+                if v_needed is not None:
+                    eta_penalty = (
+                        policy.eta_bias_strength
+                        * abs(reg.speed_mps - v_needed)
+                        / max(v_needed, 0.5)
+                    )
+                    w *= math.exp(-eta_penalty)
+                if policy.pace_budget_seconds is not None and reg.name in policy.pace_budget_seconds:
+                    target_s = policy.pace_budget_seconds[reg.name]
+                    total_def = max(0.0, target_s - rt.budget_credited_s.get(reg.name, 0.0))
+                    sustained_def = (
+                        max(0.0, policy.sustained_seconds - rt.max_sustained_s.get(reg.name, 0.0))
+                        if (policy.sustained_seconds > 0.0 and target_s > 0.0)
+                        else 0.0
+                    )
+                    deficit = max(total_def, sustained_def)
+                    if deficit > 0.0:
+                        denom = max(target_s, policy.sustained_seconds, 1.0)
+                        w *= 1.0 + policy.eta_bias_strength * (deficit / denom)
+            modulated.append(w)
+
+        prev_for_midpoint = (
+            rt.active_regime if rt.active_regime is not None else rt.last_committed_regime
+        )
+        if (
+            policy.post_midpoint_change_s is not None
+            and obs.time_s >= policy.post_midpoint_change_s - 1e-9
+            and not rt.post_midpoint_changed
+            and prev_for_midpoint is not None
+        ):
+            prev_idx = self._regime_index[prev_for_midpoint]
+            if any(modulated[j] > 0.0 for j in range(len(regimes)) if j != prev_idx):
+                modulated[prev_idx] = 0.0
+
+        weights = modulated
+        total_weight = sum(weights)
+        if total_weight <= 0.0 or not math.isfinite(total_weight):
+            if urgency_filtered:
+                fallback: list[float] = []
+                for i, reg in enumerate(regimes):
+                    if not feasible_mask[i]:
+                        fallback.append(0.0)
+                    elif policy.initial_weights is not None:
+                        fallback.append(policy.initial_weights.get(reg.name, 0.0))
+                    else:
+                        fallback.append(1.0)
+                if sum(fallback) <= 0.0:
+                    fallback = [1.0 if feasible_mask[i] else 0.0 for i in range(len(regimes))]
+                weights = fallback
+                total_weight = sum(weights)
+            else:
+                weights = base_weights
+                total_weight = sum(weights)
+
+        draw = float(state.rng.random()) * total_weight
+        chosen: PaceRegime | None = None
+        last_positive: PaceRegime | None = None
+        acc = 0.0
+        for reg, w in zip(regimes, weights, strict=True):
+            if w <= 0.0:
+                continue
+            last_positive = reg
+            acc += w
+            if draw < acc:
+                chosen = reg
+                break
+        if chosen is None:
+            assert last_positive is not None
+            chosen = last_positive
+        return chosen
+
+    def decide(self, obs: Observation, state: MindState) -> MindDecision:
+        rt = self._runtime_state(state)
+        self._credit_elapsed_time(obs, rt)
+
+        inner_decision = self._inner.decide(obs, state)
+        if inner_decision.mode != "move":
+            rt.active_regime = None
+            rt.current_band_run_regime = None
+            rt.current_band_run_s = 0.0
+            rt.last_obs_time_s = obs.time_s
+            return inner_decision
+
+        entering_move = rt.active_regime is None
+        need_switch = (
+            entering_move
+            or obs.time_s >= rt.next_switch_s - 1e-9
+            or self._is_urgent_switch_needed(obs, inner_decision, rt)
+        )
+        if need_switch:
+            prev_active = rt.active_regime
+            prev_committed = rt.last_committed_regime
+            chosen = self._sample_regime(
+                obs,
+                inner_decision,
+                state,
+                rt,
+                is_leg_entry=entering_move,
+            )
+            eff_dwell = self._effective_dwells[chosen.name]
+            dwell_s = eff_dwell.sample(state.rng)
+            if (
+                self._policy.post_midpoint_change_s is not None
+                and obs.time_s >= self._policy.post_midpoint_change_s - 1e-9
+                and prev_committed is not None
+                and chosen.name != prev_committed
+            ):
+                rt.post_midpoint_changed = True
+
+            if chosen.name != prev_active:
+                rt.active_regime = chosen.name
+                rt.regime_start_s = obs.time_s
+                rt.min_dwell_until_s = obs.time_s + eff_dwell.min_s
+                if chosen.name != rt.current_band_run_regime:
+                    rt.current_band_run_regime = chosen.name
+                    rt.current_band_run_s = 0.0
+            rt.next_switch_s = obs.time_s + dwell_s
+            rt.last_committed_regime = chosen.name
+
+        assert rt.active_regime is not None
+        regime = self._regimes_by_name[rt.active_regime]
+        assert regime.gait is not None
+        rt.last_obs_time_s = obs.time_s
+        return replace(
+            inner_decision,
+            preferred_speed_mps=regime.speed_mps,
+            gait=regime.gait,
+            action_tag=self._action_tags[regime.name],
         )
