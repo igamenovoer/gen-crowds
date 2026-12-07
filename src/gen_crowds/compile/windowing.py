@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 import math
 
@@ -254,6 +255,22 @@ def segment_avatar_windows(
             return next_start_frame, actual_overlap_s
         return cut_frame, 0.0
 
+    edge_act_min = config.min_window_edge_act_duration_s
+    act_boundaries = tuple(a.t_start_s for a in acts[1:]) if edge_act_min else ()
+
+    def _has_short_edge_act(cut_frame: int, next_start_frame: int) -> bool:
+        # A cut exactly on a transition leaves no fragment of the act on the other side.
+        cut_t = float(timestamps_s[cut_frame])
+        start_t = float(timestamps_s[next_start_frame])
+        previous = bisect_left(act_boundaries, cut_t - 1e-8) - 1
+        following = bisect_right(act_boundaries, start_t + 1e-8)
+        return (
+            previous >= 0 and cut_t - act_boundaries[previous] < edge_act_min - 1e-8
+        ) or (
+            following < len(act_boundaries)
+            and act_boundaries[following] - start_t < edge_act_min - 1e-8
+        )
+
     def _find_earliest_pace_transition_frame(
         cur_start: int,
         prev_cut_frame: int,
@@ -287,14 +304,10 @@ def segment_avatar_windows(
                 continue
             if active_portal_ids[cand_f] is not None:
                 continue
-            if overlap_s > 0.0 and cand_t - overlap_s <= t_cur + 1e-9:
-                continue
-            if t_end_all - (cand_t - overlap_s) < min_win - 1e-9:
-                continue
             next_start_frame, _ = _overlap_walk_next_start(cand_f, cur_start)
-            if next_start_frame <= cur_start:
-                continue
             if t_end_all - float(timestamps_s[next_start_frame]) < min_win - 1e-9:
+                continue
+            if act_boundaries and _has_short_edge_act(cand_f, next_start_frame):
                 continue
             if earliest_frame is None or cand_f < earliest_frame:
                 earliest_frame = cand_f
@@ -313,6 +326,7 @@ def segment_avatar_windows(
     prev_cut_frame = 0
     prev_seam: WindowSeam | None = None
     win_idx = 0
+    stationary_min = config.min_stationary_seam_duration_s
 
     while True:
         t_cur = float(timestamps_s[start_frame])
@@ -342,8 +356,10 @@ def segment_avatar_windows(
         else:
             assert max_win is not None
             assert yaw_rates is not None
+            # The new window must cover at least one frame beyond the previous cut.
+            earliest_cut = min(max_cut_frame, max(start_frame + 1, prev_cut_frame + 1))
             min_cut_frame = _frame_index_nearest(
-                timestamps_s, t_cur + min_win, start_frame + 1, max_cut_frame
+                timestamps_s, t_cur + min_win, earliest_cut, max_cut_frame
             )
 
             # Pass 1: Search for a stationary hold seam inside [min_win, max_win].
@@ -353,7 +369,7 @@ def segment_avatar_windows(
             for act in acts:
                 if act.mode not in _STATIONARY_SEAM_MODES:
                     continue
-                if act.duration_s + 1e-9 < config.min_stationary_seam_duration_s:
+                if stationary_min is None or act.duration_s + 1e-9 < stationary_min:
                     continue
                 pad = min(0.25 * act.duration_s, 0.5)
                 lo_t = max(act.t_start_s + pad, t_cur + min_win)
@@ -409,15 +425,19 @@ def segment_avatar_windows(
                 search_hi_f = min(search_hi_f, n - 2)
 
                 best_walk_frame = search_hi_f
-                best_walk_cost = math.inf
+                best_walk_score = (True, math.inf)
                 for f in range(search_lo_f, search_hi_f + 1):
                     # Penalize high curvature and portal/bottleneck cuts; favor near ideal_cut_t.
                     portal_pen = 5.0 if active_portal_ids[f] is not None else 0.0
                     bn_pen = 2.0 if bottleneck_ids[f] is not None else 0.0
                     dist_pen = 0.25 * abs(float(timestamps_s[f]) - ideal_cut_t)
-                    cost = float(yaw_rates[f]) + portal_pen + bn_pen + dist_pen
-                    if cost < best_walk_cost:
-                        best_walk_cost = cost
+                    short_edge = False
+                    if act_boundaries:
+                        next_frame, _ = _overlap_walk_next_start(f, start_frame)
+                        short_edge = _has_short_edge_act(f, next_frame)
+                    score = (short_edge, float(yaw_rates[f]) + portal_pen + bn_pen + dist_pen)
+                    if score < best_walk_score:
+                        best_walk_score = score
                         best_walk_frame = f
 
                 cut_frame = max(start_frame + 1, min(best_walk_frame, n - 2))

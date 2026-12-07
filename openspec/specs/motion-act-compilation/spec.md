@@ -36,7 +36,7 @@ The compiler SHALL classify each compiled frame into a neutral tightness tier (`
 - **THEN** the compiled `ConstraintSample` list has larger inter-sample time spacing (`tightness="loose"`) across the open plaza, dense `"strict"` samples with smaller `drift_budget_m` through the bottleneck, and `"strict"` samples with `constrain_heading=True` at the stationary landmark dwell
 
 ### Requirement: Segment long episodes into capability-bounded motion windows at natural seams
-The compiler SHALL partition each avatar's compiled timeline into ordered `MotionWindow` records whose durations do not exceed `capabilities.max_window_duration_s` (when finite), preferring cuts at low-velocity stationary holds (`seam_kind="stationary_hold"`) and falling back to overlapping locomotion cuts (`seam_kind="overlap_walk"` with positive `overlap_s`) when a continuous walk exceeds the window limit.
+The compiler SHALL partition each avatar's compiled timeline into ordered `MotionWindow` records whose durations do not exceed `capabilities.max_window_duration_s` (when finite). A numeric `min_stationary_seam_duration_s` SHALL preserve the preference for low-velocity stationary cuts (`seam_kind="stationary_hold"`). When this option is `null` and the overlap-blend target is positive, the compiler SHALL use overlapping cuts throughout the timeline.
 
 #### Scenario: Prefer cutting a 24-second multi-goal episode at a stationary dwell seam
 - **WHEN** an avatar executes a `24.0 s` episode containing a `3.5 s` stationary `"interact"` dwell around `t = 11 s` under a backend profile with `max_window_duration_s = 12.0`
@@ -45,6 +45,14 @@ The compiler SHALL partition each avatar's compiled timeline into ordered `Motio
 #### Scenario: Fall back to overlap_walk seams during a long continuous walk
 - **WHEN** an avatar walks continuously for `20.0 s` with no stationary pause under a backend profile with `max_window_duration_s = 10.0` and `overlap_duration_s = 0.5`
 - **THEN** the compiler partitions the timeline into overlapping `<= 10.0 s` windows connected by `seam_kind="overlap_walk"` seams with `overlap_s = 0.5`
+
+#### Scenario: Cap an overlap when a short window has less time available
+- **WHEN** the configured overlap equals the minimum window duration and a frame-aligned cut leaves less time available
+- **THEN** the compiler records the overlap that both windows cover on the frame grid and advances the window start and end along the timeline
+
+#### Scenario: Select an overlap cut that avoids a short motion act fragment
+- **WHEN** a positive `min_window_edge_act_duration_s` is configured and candidates for an overlap cut include edges with motion act fragments shorter than that duration
+- **THEN** the compiler prefers eligible candidates whose outgoing window end and incoming window start avoid those fragments
 
 ### Requirement: Compute a Stage 2 editorial audit and canonical JSON v1 CrowdEpisode persistence
 Compiling an episode SHALL return an immutable `CrowdEpisode` containing source scene and trace fingerprints, the applied `MotionBackendCapabilities`, per-avatar compiled tracks, `MotionAct`s, `ConstraintSample`s, `MotionWindow`s, a `Stage2Audit` summary, and a canonical SHA-256 fingerprint, and SHALL support lossless schema-v1 JSON `save`/`load` round-trips with default fingerprint verification.

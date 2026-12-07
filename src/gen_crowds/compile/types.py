@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -58,7 +58,7 @@ class CompilerConfig:
     strict_stride_s: float = 0.25
     moderate_stride_s: float = 0.60
     loose_stride_s: float = 1.20
-    min_stationary_seam_duration_s: float = 1.0
+    min_stationary_seam_duration_s: float | None = 1.0
     vertical_tolerance_m: float = 1.75
     default_body_radius_m: float = 0.28
     default_planning_radius_m: float = 0.35
@@ -66,6 +66,7 @@ class CompilerConfig:
     default_role: str = "visitor"
     clearance_tolerance_m: float = 1e-3
     split_windows_on_pace_change: bool = False
+    min_window_edge_act_duration_s: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -115,13 +116,14 @@ class CompilerConfig:
         object.__setattr__(self, "strict_stride_s", s_stride)
         object.__setattr__(self, "moderate_stride_s", m_stride)
         object.__setattr__(self, "loose_stride_s", l_stride)
-        object.__setattr__(
-            self,
-            "min_stationary_seam_duration_s",
-            _require_positive_float(
-                self.min_stationary_seam_duration_s, "min_stationary_seam_duration_s"
-            ),
-        )
+        if self.min_stationary_seam_duration_s is not None:
+            object.__setattr__(
+                self,
+                "min_stationary_seam_duration_s",
+                _require_positive_float(
+                    self.min_stationary_seam_duration_s, "min_stationary_seam_duration_s"
+                ),
+            )
         object.__setattr__(
             self,
             "vertical_tolerance_m",
@@ -149,6 +151,13 @@ class CompilerConfig:
                 "split_windows_on_pace_change must be a bool, "
                 f"got {self.split_windows_on_pace_change!r}"
             )
+        object.__setattr__(
+            self,
+            "min_window_edge_act_duration_s",
+            _require_nonnegative_float(
+                self.min_window_edge_act_duration_s, "min_window_edge_act_duration_s"
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -172,6 +181,8 @@ class CompilerConfig:
         }
         if self.split_windows_on_pace_change:
             payload["split_windows_on_pace_change"] = True
+        if self.min_window_edge_act_duration_s:
+            payload["min_window_edge_act_duration_s"] = self.min_window_edge_act_duration_s
         return payload
 
     @classmethod
@@ -197,6 +208,7 @@ class CompilerConfig:
             default_role=data.get("default_role", "visitor"),
             clearance_tolerance_m=data.get("clearance_tolerance_m", 1e-3),
             split_windows_on_pace_change=data.get("split_windows_on_pace_change", False),
+            min_window_edge_act_duration_s=data.get("min_window_edge_act_duration_s", 0.0),
         )
 
 

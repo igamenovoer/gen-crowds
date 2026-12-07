@@ -161,6 +161,10 @@ class MotionContractsTests(unittest.TestCase):
         restored = MotionBackendCapabilities.from_dict(as_dict)
         self.assertEqual(caps, restored)
 
+        full_overlap = MotionBackendCapabilities(overlap_duration_s=2.0)
+        self.assertEqual(full_overlap.overlap_duration_s, full_overlap.min_window_duration_s)
+        self.assertEqual(full_overlap, MotionBackendCapabilities.from_dict(full_overlap.to_dict()))
+
         unbounded = MotionBackendCapabilities(max_window_duration_s=None, overlap_duration_s=0.0)
         self.assertIsNone(unbounded.max_window_duration_s)
         self.assertEqual(unbounded, MotionBackendCapabilities.from_dict(unbounded.to_dict()))
@@ -180,7 +184,7 @@ class MotionContractsTests(unittest.TestCase):
             MotionBackendCapabilities(
                 max_window_duration_s=10.0,
                 min_window_duration_s=2.0,
-                overlap_duration_s=2.0,
+                overlap_duration_s=2.01,
             )
 
     def test_topology_agnostic_skeleton_tracks_15j_and_77j(self) -> None:

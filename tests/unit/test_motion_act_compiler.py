@@ -526,6 +526,74 @@ class ConstraintsWindowingAndEpisodeTests(unittest.TestCase):
             self.assertAlmostEqual(wins_b[i].t_end_s - wins_b[i + 1].t_start_s, 0.5, places=3)
         self.assertEqual(ep_b.audit.overlap_seam_count, len(wins_b) - 1)
 
+    def test_full_overlap_target_is_capped_at_short_windows(self) -> None:
+        scene = _build_room_with_pillar_scene()
+        caps = MotionBackendCapabilities(
+            max_window_duration_s=2.0,
+            overlap_duration_s=2.0,
+        )
+        config = CompilerConfig(min_stationary_seam_duration_s=None)
+        self.assertEqual(CompilerConfig.from_dict(config.to_dict()), config)
+
+        # The source clock places the last usable frame before the window limit
+        # at 1.5 seconds. The overlap must still allow at least one new frame.
+        dt = 0.75
+        positions = np.tile((2.0, 3.0, 0.0), (7, 1))
+        spans = (BehaviorSpan(0.0, 4.5, "hold", "stand", "wait"),)
+        _, trace = _make_trace_from_positions(
+            scene, {"a1": positions}, {"a1": spans}, dt_s=dt
+        )
+        episode = compile_crowd_episode(scene, trace, capabilities=caps, config=config)
+        windows = episode.avatars["a1"].windows
+        self.assertEqual(windows[0].start_frame, 0)
+        self.assertEqual(windows[-1].end_frame, len(positions) - 1)
+        self.assertGreater(len(windows), 1)
+        for before, after in zip(windows, windows[1:]):
+            self.assertGreater(after.start_frame, before.start_frame)
+            self.assertGreater(after.end_frame, before.end_frame)
+            seam = before.exit_seam
+            assert seam is not None
+            self.assertEqual(seam, after.entry_seam)
+            self.assertEqual(seam.kind, "overlap_walk")
+            self.assertEqual(seam.overlap_s, before.t_end_s - after.t_start_s)
+            self.assertEqual(seam.overlap_s, before.duration_s - dt)
+            self.assertLessEqual(seam.overlap_s, after.duration_s)
+
+    def test_overlap_cut_avoids_one_frame_act_fragments_at_either_edge(self) -> None:
+        outer = [(0.0, 0.0), (30.0, 0.0), (30.0, 10.0), (0.0, 10.0)]
+        scene = bake_from_polygons("main", outer, elevation_z=0.0).to_nav_scene()
+        caps = MotionBackendCapabilities(overlap_duration_s=2.0)
+        dt = 1.0 / caps.output_fps
+        times = np.arange(511) * dt
+        positions = np.column_stack([2.0 + times, np.full(len(times), 5.0), np.zeros(len(times))])
+        config = CompilerConfig(
+            min_stationary_seam_duration_s=None,
+            min_window_edge_act_duration_s=2 * dt,
+        )
+        self.assertEqual(CompilerConfig.from_dict(config.to_dict()), config)
+
+        for transition_frame in (241, 299):
+            with self.subTest(transition_frame=transition_frame):
+                transition = float(times[transition_frame])
+                spans = (
+                    BehaviorSpan(0.0, transition, "move", "jog", "jog_forward"),
+                    BehaviorSpan(transition, float(times[-1]), "move", "walk", "walk_forward"),
+                )
+                _, trace = _make_trace_from_positions(
+                    scene, {"a1": positions}, {"a1": spans}, dt_s=dt
+                )
+                baseline = compile_crowd_episode(scene, trace, capabilities=caps)
+                episode = compile_crowd_episode(scene, trace, capabilities=caps, config=config)
+                track = episode.avatars["a1"]
+                self.assertEqual(track.acts, baseline.avatars["a1"].acts)
+                self.assertEqual(baseline.avatars["a1"].windows[0].end_frame, 300)
+                before, after = track.windows
+                self.assertEqual(before.end_frame, 299)
+                self.assertEqual(before.end_frame - after.start_frame, 60)
+                for window in track.windows:
+                    for act in window.acts:
+                        self.assertGreaterEqual(round(act.duration_s * caps.output_fps), 2)
+
     def test_compile_crowd_episode_end_to_end_determinism_and_json_roundtrip(self) -> None:
         scene = _build_plaza_and_bottleneck_scene()
         avatars = [
@@ -1017,6 +1085,12 @@ class ConstraintsWindowingAndEpisodeTests(unittest.TestCase):
                 min_window_duration_s=2.0,
                 continuation_mode="overlap_blend",
                 overlap_duration_s=1.99,
+            ),
+            MotionBackendCapabilities(
+                max_window_duration_s=10.0,
+                min_window_duration_s=2.0,
+                continuation_mode="overlap_blend",
+                overlap_duration_s=2.0,
             ),
             MotionBackendCapabilities(
                 max_window_duration_s=None,

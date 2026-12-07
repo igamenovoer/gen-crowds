@@ -124,9 +124,9 @@ class MotionBackendCapabilities:
             )
 
         overlap = _require_nonnegative_float(self.overlap_duration_s, "overlap_duration_s")
-        if self.max_window_duration_s is not None and overlap >= min_win:
+        if self.max_window_duration_s is not None and overlap > min_win:
             raise ValueError(
-                f"overlap_duration_s ({overlap}) must be < min_window_duration_s ({min_win}) "
+                f"overlap_duration_s ({overlap}) must be <= min_window_duration_s ({min_win}) "
                 "when max_window_duration_s is bounded"
             )
         object.__setattr__(self, "overlap_duration_s", overlap)
