@@ -78,3 +78,34 @@ Stage 1 intentionally treats collision avoidance as **best-effort** rather than 
 - **Smooth degradation with surface-valid boundary sliding:** Under `"powerlaw"` and `"orca"`, steering softly targets `planning_radius_m` when space permits and compresses gracefully toward `body_radius_m` (or closer) in cramped spaces while keeping non-portal motion grounded on walkable polygons (`wall_clearance >= 0.0` m) without hard positional snap-back jitter. By default (`SimConfig.allow_tight_corridor_fallback=True`), `Simulation` prefers strict `planning_radius_m` corridors and falls back to tighter radii (`body_radius_m`, then `0.0`) only if no wider corridor exists, logging every fallback in `Stage1Audit.degraded_route_warnings` while keeping direct `NavScene.find_path` strict.
 - **Honest post-run audit separation:** `Stage1Audit` never hides tight passes, overlaps, or forced arbiter watchdog releases—callers and downstream Stage 2/5 stages inspect `min_wall_clearance_m`, `min_pairwise_distance_m`, `pairwise_overlap_duration_s`, `wall_breach_duration_s`, `degraded_route_warnings`, and `deadlock_warnings` to decide strict vs. degraded acceptance.
 - **Stage 1 completion boundary:** Stage 1 delivers deterministic CPU crowd simulation traces (`SimulationTrace`); editorial Motion-Act compilation (Stage 2), pluggable neural skeleton synthesis such as Kimodo (Stage 3), 3D contact grounding (Stage 4), and joint 3D skeleton audit/retake loops (Stage 5) build cleanly atop `SimulationTrace` in subsequent stages.
+
+## Exact recorded traffic
+
+`Simulation(..., replay_trajectories=[...], timestamps_s=...)` combines live `AvatarSpec` actors with immutable `RecordedTrajectory` actors. A recording supplies `avatar_id`, `timestamps_s`, `positions_xyz`, `velocities_xyz`, `headings_rad`, `speeds_mps`, `surface_ids`, `active_portal_ids`, and an optional physical `profile` and `behavior_spans`. The recorded arrays must be finite, aligned and use one strictly increasing uniform clock. Every replay actor uses exactly the same clock; live and replay IDs must be distinct. The clock is inferred from recordings when `timestamps_s` is omitted. Supply it explicitly for an all-live revision with a nonzero start time.
+
+Recorded motion bypasses native integration, yaw/acceleration limits, navigation projection and live mind evaluation. Replay actors appear in peers, neighbors, place capacity and passage occupancy. `NeighborObs.is_replay` and `PeerObs.is_replay` identify them. ORCA assigns live actors full avoidance responsibility around recorded traffic; PowerLaw applies its unilateral response to recorded position and velocity. Both remain best-effort: fixed traffic or an impossible space can still produce a measured collision. The `stub` backend does not avoid collisions. Recorded actors never enter live queues or yield to a new reservation.
+
+The simulation `dt_s` must match the recorded rate. `run(duration_s)` advances an elapsed duration ending on a covered source sample, preserving absolute timestamps, and `step()` consumes the next recorded sample. Conflicting step durations, off-grid run endpoints and running past the recording raise `ValueError`. Subset selection and source-plan integrity are caller responsibilities; the simulator does not interpolate or extrapolate.
+
+```python
+import numpy as np
+import gen_crowds as gc
+
+scene = gc.NavSceneBuilder().add_box_surface("floor", 0, 0, 10, 10).build()
+clock = np.array([10.0, 10.1, 10.2])
+positions = np.array([[5.0, 5.0, 0.0], [5.1, 5.0, 0.0], [5.2, 5.0, 0.0]])
+recorded = gc.RecordedTrajectory(
+    "recorded", clock, positions, np.tile((1.0, 0.0, 0.0), (3, 1)),
+    np.zeros(3), np.ones(3), ("floor",) * 3, (None,) * 3,
+)
+live = gc.AvatarSpec("newcomer", (2.0, 2.0, 0.0))
+sim = gc.Simulation(
+    scene, [live], replay_trajectories=[recorded],
+    config=gc.SimConfig(dt_s=0.1, steering="orca"),
+)
+trace = sim.run(0.2)
+np.testing.assert_array_equal(trace.timestamps_s, clock)
+np.testing.assert_array_equal(trace.avatars["recorded"].positions_xyz, positions)
+```
+
+The native boundary exposes `AgentParams.is_replay` (default false) and `WorldStepper.step(commands, dt_s, prescribed_states=[])`. Provide exactly one complete prescribed state per replay actor each step. Unknown, duplicate or missing IDs and invalid kinematic or scene identities fail before changing state. Derived clearance and proximity values are recomputed; they are not part of the prescribed motion.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import math
 from pathlib import Path
 import tempfile
@@ -27,7 +28,6 @@ from gen_crowds.sim import (
     AvatarSpec,
     GoalQueueMind,
     GoToPlace,
-    GoToPoint,
     SimConfig,
     Simulation,
 )
@@ -191,6 +191,67 @@ class MotionActCoalesceTests(unittest.TestCase):
 
 
 class TrajectoryFairingTests(unittest.TestCase):
+    def test_frozen_motion_survives_fairing_and_episode_roundtrip(self) -> None:
+        scene = _build_room_with_pillar_scene()
+        n, dt = 121, 1 / 30
+        x = np.linspace(1.0, 8.0, n)
+        zigzag = 0.07 * np.sin(np.arange(n) * 2.0)
+        source = np.column_stack((np.ones(n), 2.0 + zigzag, np.zeros(n)))
+        live = np.column_stack((x, 8.0 + zigzag, np.zeros(n)))
+        span = (BehaviorSpan(0.0, (n - 1) * dt, "move", "walk", "walk_path"),)
+        _, trace = _make_trace_from_positions(
+            scene, {"source": source, "live": live}, {"source": span, "live": span}, dt_s=dt
+        )
+        # Retain supplied channels even when they cannot be reconstructed from positions.
+        recorded = replace(
+            trace.avatars["source"],
+            positions_xyz=np.round(source, 9),
+            velocities_xyz=np.full((n, 3), 0.125),
+            speeds_mps=np.full(n, 0.75),
+            headings_rad=np.round(np.linspace(-3.0, 3.0, n), 9),
+            nearest_neighbor_dists_m=np.full(n, 99.0),
+        )
+        trace = replace(trace, timestamps_s=np.round(trace.timestamps_s, 9),
+                        avatars={**trace.avatars, "source": recorded})
+        source_acts = coalesce_behavior_spans(
+            avatar_id="source", spans=recorded.behavior_spans,
+            timestamps_s=trace.timestamps_s, speeds_mps=recorded.speeds_mps,
+        )
+        source_acts = tuple(replace(act, act_id="retained-" + act.act_id) for act in source_acts)
+        episode = compile_crowd_episode(
+            scene, trace, frozen_actor_ids={"source"}, frozen_acts={"source": source_acts},
+            config=CompilerConfig(fairing_sigma_s=0.3)
+        )
+        frozen = episode.avatars["source"]
+        for channel in ("positions_xyz", "velocities_xyz", "speeds_mps", "headings_rad"):
+            np.testing.assert_array_equal(getattr(frozen, channel), getattr(recorded, channel))
+        self.assertEqual(frozen.surface_ids, recorded.surface_ids)
+        self.assertEqual(frozen.active_portal_ids, recorded.active_portal_ids)
+        self.assertEqual(tuple(act.act_id for act in frozen.acts), tuple(act.act_id for act in source_acts))
+        self.assertFalse(np.array_equal(episode.avatars["live"].positions_xyz, live))
+        self.assertLess(float(frozen.nearest_neighbor_dists_m.max()), 12.0)
+        self.assertLessEqual(episode.audit.compiled_min_pairwise_distance_m,
+                             episode.audit.raw_min_pairwise_distance_m + 0.01)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "episode.json"
+            save_crowd_episode(episode, path)
+            reloaded = load_crowd_episode(path)
+            for channel in ("positions_xyz", "velocities_xyz", "speeds_mps", "headings_rad"):
+                np.testing.assert_array_equal(getattr(reloaded.avatars["source"], channel), getattr(recorded, channel))
+            np.testing.assert_array_equal(reloaded.timestamps_s, trace.timestamps_s)
+
+    def test_unknown_frozen_actor_is_rejected(self) -> None:
+        scene = _build_room_with_pillar_scene()
+        positions = np.array([[1.0, 2.0, 0.0], [1.1, 2.0, 0.0]])
+        span = (BehaviorSpan(0.0, 1 / 30, "move", "walk", "walk_path"),)
+        _, trace = _make_trace_from_positions(scene, {"live": positions}, {"live": span})
+        with self.assertRaisesRegex(ValueError, "unknown frozen actor"):
+            compile_crowd_episode(scene, trace, frozen_actor_ids={"missing"})
+        with self.assertRaisesRegex(ValueError, "only reference frozen"):
+            compile_crowd_episode(scene, trace, frozen_acts={"live": ()})
+        fallback = compile_crowd_episode(scene, trace, frozen_actor_ids={"live"}, frozen_acts={"live": ()})
+        self.assertTrue(fallback.avatars["live"].acts)
+
     def test_fairing_smooths_zigzag_obstacle_turn_preserving_clearance(self) -> None:
         scene = _build_room_with_pillar_scene()
         dt = 1.0 / 30.0

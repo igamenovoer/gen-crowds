@@ -1002,7 +1002,47 @@ void test_best_effort_local_steering_and_boundary_sliding() {
     }
 }
 
+void test_prescribed_actor_states() {
+    using namespace gen_crowds::sim;
+    auto mesh = std::make_shared<NavMesh>(make_two_level_scene());
+    AgentState recorded;
+    recorded.id = "recorded";
+    recorded.position = {2.0, 2.0, 0.123456789};
+    recorded.velocity = {1.234, -0.4, 0.2};
+    recorded.heading_rad = -3.123;
+    recorded.speed_mps = 1.9;
+    recorded.surface_id = "plaza";
+    AgentParams profile;
+    profile.is_replay = true;
+    WorldStepper stepper(mesh, {recorded}, {profile}, SteeringKind::Orca);
+    check(stepper.states()[0].position.z == recorded.position.z, "replay initialization preserves elevation");
+    SteeringCommand command;
+    command.active_move = true;
+    command.target_xyz = {11, 9, 0};
+    command.preferred_speed_mps = 8;
+    AgentState next = recorded;
+    next.position = {13.0, 5.0, 0.456789};
+    next.velocity = {3.0, 1.0, 2.0};
+    next.speed_mps = 3.0;
+    next.heading_rad = 3.14;
+    next.active_portal_id = "ramp";
+    stepper.step({command}, 0.1, {next});
+    const auto& result = stepper.states()[0];
+    check(result.position.z == next.position.z && result.position.x == next.position.x, "replay bypasses kinematics and projection");
+    check(result.velocity.z == next.velocity.z && result.heading_rad == next.heading_rad && result.speed_mps == next.speed_mps, "replay preserves every kinematic channel");
+    check(result.active_portal_id == "ramp" && result.surface_id == "plaza", "replay preserves crossing state");
+    bool threw = false;
+    try { stepper.step({command}, 0.1); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "missing prescribed state rejected");
+    next.id = "wrong";
+    threw = false;
+    try { stepper.step({command}, 0.1, {next}); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "wrong prescribed identity rejected");
+    check(stepper.states()[0].id == "recorded", "invalid update leaves old state intact");
+}
+
 int main() {
+    test_prescribed_actor_states();
     test_nav_mesh_and_clearance();
     test_convex_nav_surface_bvh_clearances_and_constraints();
     test_prep_bakers_and_bottlenecks();

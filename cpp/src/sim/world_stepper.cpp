@@ -4,6 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "gen_crowds/nav/clearance.hpp"
 #include "gen_crowds/sim/kinematics.hpp"
@@ -33,7 +35,16 @@ WorldStepper::WorldStepper(
         throw std::invalid_argument("vertical_tolerance_m must be positive");
     }
 
-    for (auto& state : states_) {
+    std::unordered_set<std::string> ids;
+    for (std::size_t i = 0; i < states_.size(); ++i) {
+        auto& state = states_[i];
+        if (state.id.empty() || !ids.insert(state.id).second) {
+            throw std::invalid_argument("Agent IDs must be nonempty and unique");
+        }
+        if (params_[i].is_replay) {
+            validate_prescribed_state(state);
+            continue;
+        }
         const auto located = nav::locate_surface(*nav_mesh_, state.position, state.surface_id);
         state.surface_id = located.surface_id;
         if (located.on_surface) {
@@ -41,6 +52,19 @@ WorldStepper::WorldStepper(
         }
     }
     refresh_metrics();
+}
+
+void WorldStepper::validate_prescribed_state(const AgentState& state) const {
+    if (state.id.empty() || !std::isfinite(state.position.x) ||
+        !std::isfinite(state.position.y) || !std::isfinite(state.position.z) ||
+        !std::isfinite(state.velocity.x) || !std::isfinite(state.velocity.y) ||
+        !std::isfinite(state.velocity.z) || !std::isfinite(state.heading_rad) ||
+        !std::isfinite(state.speed_mps) || state.speed_mps < 0.0 ||
+        !nav_mesh_->find_surface_index(state.surface_id).has_value() ||
+        (!state.active_portal_id.empty() &&
+         !nav_mesh_->find_portal_index(state.active_portal_id).has_value())) {
+        throw std::invalid_argument("Invalid prescribed actor state");
+    }
 }
 
 void WorldStepper::refresh_metrics() {
@@ -71,7 +95,8 @@ void WorldStepper::refresh_metrics() {
     }
 }
 
-void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_s) {
+void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_s,
+                        const std::vector<AgentState>& prescribed_states) {
     if (commands.size() != states_.size()) {
         throw std::invalid_argument("Steering commands length mismatch");
     }
@@ -79,12 +104,33 @@ void WorldStepper::step(const std::vector<SteeringCommand>& commands, double dt_
         throw std::invalid_argument("dt_s must be positive and finite");
     }
 
+    std::unordered_map<std::string, const AgentState*> prescribed;
+    for (const auto& state : prescribed_states) {
+        validate_prescribed_state(state);
+        if (!prescribed.emplace(state.id, &state).second) {
+            throw std::invalid_argument("Duplicate prescribed actor ID");
+        }
+    }
+    for (std::size_t i = 0; i < states_.size(); ++i) {
+        const bool supplied = prescribed.contains(states_[i].id);
+        if (supplied != params_[i].is_replay) {
+            throw std::invalid_argument("Prescribed state coverage must match replay actors");
+        }
+        if (supplied) prescribed.erase(states_[i].id);
+    }
+    if (!prescribed.empty()) throw std::invalid_argument("Unknown prescribed actor ID");
+    for (const auto& state : prescribed_states) prescribed.emplace(state.id, &state);
+
     std::vector<AgentState> next_states = states_;
     for (std::size_t i = 0; i < states_.size(); ++i) {
         const auto& current = states_[i];
         const auto& param = params_[i];
         const auto& cmd = commands[i];
         auto& next = next_states[i];
+        if (param.is_replay) {
+            next = *prescribed.at(current.id);
+            continue;
+        }
 
         const auto neighbors = spatial_hash_.query_neighbors(
             states_, params_, i, param.sensing_radius_m, vertical_tolerance_m_

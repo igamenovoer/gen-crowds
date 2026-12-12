@@ -271,6 +271,7 @@ def detect_bottlenecks(
 ) -> list[BottleneckData]: ...
 
 class AgentParams:
+    is_replay: bool
     body_radius_m: float
     planning_radius_m: float
     height_m: float
@@ -306,6 +307,8 @@ class SteeringCommand:
 
 class NeighborInfo:
     @property
+    def is_replay(self) -> bool: ...
+    @property
     def index(self) -> int: ...
     @property
     def id(self) -> str: ...
@@ -331,6 +334,11 @@ class WorldStepper:
         steering_kind: SteeringKind = ...,
         vertical_tolerance_m: float = 1.75,
     ) -> None: ...
-    def step(self, commands: Sequence[SteeringCommand], dt_s: float) -> None: ...
+    def step(
+        self,
+        commands: Sequence[SteeringCommand],
+        dt_s: float,
+        prescribed_states: Sequence[AgentState] = ...,
+    ) -> None: ...
     def states(self) -> list[AgentState]: ...
     def query_neighbors(self, agent_index: int, sensing_radius_m: float) -> list[NeighborInfo]: ...

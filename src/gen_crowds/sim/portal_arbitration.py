@@ -93,6 +93,7 @@ class DeterministicPortalArbiter:
         if not isinstance(scene, NavScene):
             raise TypeError("DeterministicPortalArbiter requires a compiled NavScene")
         self._scene = scene
+        self._fixed_states = {}
         self._approach_radius_m = float(approach_radius_m)
         self._exit_clear_margin_m = float(exit_clear_margin_m)
         self._reservation_timeout_s = float(reservation_timeout_s)
@@ -135,16 +136,27 @@ class DeterministicPortalArbiter:
         if companion_leaders is not None:
             self._companion_leaders = dict(companion_leaders)
 
+    def set_fixed_occupancy(self, states):
+        """Supply current recorded occupants without creating live reservations."""
+        self._fixed_states = dict(states)
+
+    def _fixed_count(self, state):
+        if state.is_portal:
+            return sum(s.active_portal_id == state.passage_id for s in self._fixed_states.values())
+        bn = self._scene.bottlenecks[state.passage_id]
+        return sum(s.surface_id == bn.surface_id and self._bottleneck_signed_dist(bn, tuple(s.position))[1] <= self._exit_clear_margin_m
+                   for s in self._fixed_states.values())
+
     def get_passage_counts(
         self,
     ) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
         """Return (portal_counts, bottleneck_counts) mapping id -> (active_count, waiting_count)."""
         p_out = {
-            pid: (len(st.holders), st.last_waiting_count)
+            pid: (len(st.holders) + self._fixed_count(st), st.last_waiting_count)
             for pid, st in self._portal_states.items()
         }
         b_out = {
-            bid: (len(st.holders), st.last_waiting_count)
+            bid: (len(st.holders) + self._fixed_count(st), st.last_waiting_count)
             for bid, st in self._bottleneck_states.items()
         }
         return p_out, b_out
@@ -424,7 +436,7 @@ class DeterministicPortalArbiter:
             for aid, side, dist in waiting
             if now_s >= state.cooldown_until_s.get(aid, -1.0)
         ]
-        while len(state.holders) < state.lane_capacity and eligible_waiting:
+        while len(state.holders) + self._fixed_count(state) < state.lane_capacity and eligible_waiting:
             # For lane_capacity == 1, strict direction exclusivity: wait until empty.
             if state.lane_capacity == 1 and state.holders:
                 break

@@ -16,6 +16,7 @@ from gen_crowds.scene import NavScene
 from .mind import GoalQueueMind, Mind, MindState
 from .observation import BottleneckObs, NeighborObs, Observation, PeerObs, PlaceObs, PortalObs
 from .place_manager import PlaceSlotAllocator
+from .replay import RecordedTrajectory, sample_clock
 from .portal_arbitration import (
     DeterministicPortalArbiter,
     PassthroughPortalArbiter,
@@ -106,6 +107,8 @@ class Simulation:
         seed: int = 0,
         config: SimConfig | None = None,
         portal_arbiter: PortalArbiter | None = None,
+        replay_trajectories: Sequence[RecordedTrajectory] = (),
+        timestamps_s: Sequence[float] | None = None,
     ) -> None:
         if not isinstance(scene, NavScene):
             raise TypeError("scene must be a compiled NavScene instance")
@@ -115,6 +118,25 @@ class Simulation:
         self._scene = scene
         self._seed = int(seed)
         self._config = config if config is not None else SimConfig()
+        recordings = tuple(replay_trajectories)
+        if any(not isinstance(r, RecordedTrajectory) for r in recordings):
+            raise TypeError("replay_trajectories must contain RecordedTrajectory")
+        self._replay = {r.avatar_id: r for r in recordings}
+        if len(self._replay) != len(recordings):
+            raise ValueError("Duplicate recorded avatar_id")
+        self._clock = sample_clock(timestamps_s) if timestamps_s is not None else (
+            recordings[0].timestamps_s if recordings else None
+        )
+        if self._clock is not None:
+            if not math.isclose(float(self._clock[1] - self._clock[0]), self._config.dt_s, rel_tol=0, abs_tol=min(1e-8, self._config.dt_s / 4)):
+                raise ValueError("Recorded clock rate differs from simulation dt_s")
+            if any(not np.array_equal(r.timestamps_s, self._clock) for r in recordings):
+                raise ValueError("Recorded trajectories must have the exact same clock")
+        for recording in recordings:
+            if set(recording.surface_ids) - set(scene.surfaces):
+                raise ValueError(f"{recording.avatar_id}: unknown recorded surface")
+            if {p for p in recording.active_portal_ids if p is not None} - set(scene.portals):
+                raise ValueError(f"{recording.avatar_id}: unknown recorded portal")
         if portal_arbiter is not None:
             self._portal_arbiter: PortalArbiter = portal_arbiter
         elif self._config.steering in ("powerlaw", "orca"):
@@ -127,12 +149,17 @@ class Simulation:
 
         seen_ids: set[str] = set()
         self._specs: list[AvatarSpec] = []
-        self._minds: list[Mind] = []
-        self._mind_states: list[MindState] = []
+        self._minds: list[Mind | None] = []
+        self._mind_states: list[MindState | None] = []
         initial_core_states: list[_core.AgentState] = []
         core_params: list[_core.AgentParams] = []
 
-        for spec in avatars:
+        if {s.avatar_id for s in avatars} & set(self._replay):
+            raise ValueError("Replay and simulated actor IDs must be disjoint")
+        all_specs = [*avatars, *(AvatarSpec(r.avatar_id, tuple(r.positions_xyz[0]), profile=r.profile,
+                                          start_heading_rad=float(r.headings_rad[0]),
+                                          start_surface_id=r.surface_ids[0]) for r in recordings)]
+        for spec in all_specs:
             if spec.avatar_id in seen_ids:
                 raise ValueError(f"Duplicate avatar_id: {spec.avatar_id!r}")
             seen_ids.add(spec.avatar_id)
@@ -141,20 +168,22 @@ class Simulation:
                     f"Avatar {spec.avatar_id!r} references unknown start_surface_id {spec.start_surface_id!r}"
                 )
             self._specs.append(spec)
-            mind = spec.mind if spec.mind is not None else GoalQueueMind(())
+            recording = self._replay.get(spec.avatar_id)
+            mind = None if recording is not None else (spec.mind if spec.mind is not None else GoalQueueMind(()))
             if hasattr(mind, "_bind_scene"):
                 mind._bind_scene(scene)  # type: ignore[attr-defined]
             self._minds.append(mind)
-            self._mind_states.append(MindState(rng=_derive_avatar_rng(self._seed, spec.avatar_id)))
+            self._mind_states.append(None if recording is not None else MindState(rng=_derive_avatar_rng(self._seed, spec.avatar_id)))
 
             st = _core.AgentState()
             st.id = spec.avatar_id
             st.position = spec.start_xyz
             st.heading_rad = float(spec.start_heading_rad)
             st.surface_id = spec.start_surface_id or ""
-            initial_core_states.append(st)
+            initial_core_states.append(recording.state(0) if recording is not None else st)
 
             pr = _core.AgentParams()
+            pr.is_replay = recording is not None
             pr.body_radius_m = spec.profile.body_radius_m
             pr.planning_radius_m = spec.profile.planning_radius_m
             pr.height_m = spec.profile.height_m
@@ -175,7 +204,7 @@ class Simulation:
         )
 
         self._step_index = 0
-        self._time_s = 0.0
+        self._time_s = float(self._clock[0]) if self._clock is not None else 0.0
         self._avatar_ids: tuple[str, ...] = tuple(spec.avatar_id for spec in self._specs)
         self._companion_ids: frozenset[str] = frozenset(
             spec.avatar_id
@@ -276,6 +305,7 @@ class Simulation:
                 mode=dec.mode,
                 target_place_id=dec.target_place_id,
                 gaze_target_xyz=dec.gaze_target_xyz,
+                is_replay=spec.avatar_id in self._replay,
             )
         return MappingProxyType(peers)
 
@@ -301,6 +331,7 @@ class Simulation:
                 heading_rad=float(n.heading_rad),
                 distance_m=float(n.distance_m),
                 body_radius_m=float(n.body_radius_m),
+                is_replay=bool(n.is_replay),
             )
             for n in raw_neighbors
         )
@@ -417,6 +448,12 @@ class Simulation:
 
     def _evaluate_minds(self, *, force_all: bool) -> None:
         states = self._stepper.states()
+        for i, spec in enumerate(self._specs):
+            if spec.avatar_id in self._replay:
+                decision = self._replay[spec.avatar_id].decision(self._step_index)
+                self._mind_decisions[i] = self._active_decisions[i] = decision
+        if hasattr(self._portal_arbiter, "set_fixed_occupancy"):
+            self._portal_arbiter.set_fixed_occupancy({s.id: s for s in states if s.id in self._replay})
         tactical_tick = force_all or (self._step_index % self._mind_interval_ticks == 0)
         any_pending = any(bool(ev) for ev in self._pending_events)
         scheduled_due: set[int] = set()
@@ -444,6 +481,7 @@ class Simulation:
             states,
             self._mind_decisions,
             companion_ids=self._companion_ids,
+            fixed_actor_ids=frozenset(self._replay),
         )
         observations: dict[str, Observation] = {}
         proposed: dict[str, MindDecision] = {}
@@ -462,7 +500,7 @@ class Simulation:
                 peers_map=peers_map,
             )
             observations[spec.avatar_id] = obs
-            if tactical_tick or events or i in scheduled_due:
+            if spec.avatar_id not in self._replay and (tactical_tick or events or i in scheduled_due):
                 dec = self._minds[i].decide(obs, self._mind_states[i])
                 self._mind_decisions[i] = dec
             proposed[spec.avatar_id] = self._mind_decisions[i]
@@ -478,8 +516,11 @@ class Simulation:
                 states,
                 self._mind_decisions,
                 companion_ids=self._companion_ids,
+                fixed_actor_ids=frozenset(self._replay),
             )
             for i, spec in enumerate(self._specs):
+                if spec.avatar_id in self._replay:
+                    continue
                 pid = self._mind_decisions[i].target_place_id
                 if not pid or pid not in self._scene.places:
                     continue
@@ -514,6 +555,8 @@ class Simulation:
             route_bottlenecks: dict[str, tuple[str, ...]] = {}
             companion_leaders: dict[str, str] = {}
             for i, spec in enumerate(self._specs):
+                if spec.avatar_id in self._replay:
+                    continue
                 dec = proposed[spec.avatar_id]
                 route = self._ensure_intent_route(i, states[i], dec)
                 if route is not None and route.found:
@@ -526,9 +569,12 @@ class Simulation:
                 route_portals, route_bottlenecks, companion_leaders
             )
 
-        arbitrated = self._portal_arbiter.arbitrate(observations, proposed)
+        arbitrated = self._portal_arbiter.arbitrate(
+            {a: o for a, o in observations.items() if a not in self._replay},
+            {a: d for a, d in proposed.items() if a not in self._replay},
+        )
         for i, spec in enumerate(self._specs):
-            dec = arbitrated[spec.avatar_id]
+            dec = proposed[spec.avatar_id] if spec.avatar_id in self._replay else arbitrated[spec.avatar_id]
             self._active_decisions[i] = dec
             if dec.mode == "move" and self._intent_routes[i] is not None:
                 self._active_routes[i] = self._intent_routes[i]
@@ -743,14 +789,22 @@ class Simulation:
         if not math.isfinite(step_dt) or step_dt <= 0.0:
             raise ValueError(f"dt_s must be positive and finite, got {step_dt!r}")
 
+        if self._clock is not None:
+            if self._step_index + 1 >= len(self._clock):
+                raise ValueError("Simulation has reached the recorded clock end")
+            expected_dt = float(self._clock[self._step_index + 1] - self._clock[self._step_index])
+            if dt_s is not None and not math.isclose(step_dt, expected_dt, rel_tol=0, abs_tol=min(1e-8, expected_dt / 4)):
+                raise ValueError("step dt_s conflicts with the recorded clock")
+            step_dt = expected_dt
         states_before = self._stepper.states()
         commands = [
+            _core.SteeringCommand() if self._specs[i].avatar_id in self._replay else
             self._build_steering_command(i, states_before[i], self._active_decisions[i])
             for i in range(len(self._specs))
         ]
-        self._stepper.step(commands, step_dt)
+        self._stepper.step(commands, step_dt, [r.state(self._step_index + 1) for r in self._replay.values()])
         self._step_index += 1
-        self._time_s = self._step_index * step_dt
+        self._time_s = float(self._clock[self._step_index]) if self._clock is not None else self._step_index * step_dt
 
         states_after = self._stepper.states()
         for i, st in enumerate(states_after):
@@ -795,7 +849,14 @@ class Simulation:
         dur = float(duration_s)
         if not math.isfinite(dur) or dur < 0.0:
             raise ValueError(f"duration_s must be non-negative and finite, got {duration_s!r}")
-        steps = int(round(dur / self._config.dt_s))
+        if self._clock is not None:
+            target = self._time_s + dur
+            index = int(np.argmin(np.abs(self._clock - target)))
+            if not math.isclose(float(self._clock[index]), target, rel_tol=0, abs_tol=min(1e-8, self._config.dt_s / 4)):
+                raise ValueError("Run duration must end on a covered recorded sample")
+            steps = index - self._step_index
+        else:
+            steps = int(round(dur / self._config.dt_s))
         for _ in range(steps):
             self.step()
         return self.build_trace()

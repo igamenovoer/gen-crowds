@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 import math
 
@@ -403,9 +403,15 @@ def fair_crowd_trajectories(
     config: CompilerConfig,
     body_radii_m: Mapping[str, float],
     planning_radii_m: Mapping[str, float],
+    frozen_actor_ids: Collection[str] = (),
 ) -> FairingResult:
     """Fair all N avatars' 3D trajectories while re-verifying wall and pairwise clearance."""
     ordered_ids = sorted(trace.avatars.keys())
+    if isinstance(frozen_actor_ids, (str, bytes)):
+        raise ValueError("frozen_actor_ids must be a collection of actor IDs")
+    frozen = frozenset(frozen_actor_ids)
+    if frozen.difference(ordered_ids):
+        raise ValueError(f"unknown frozen actor IDs: {sorted(frozen.difference(ordered_ids))}")
     ts = trace.timestamps_s
     dt_s = float(trace.dt_s)
     n_frames = int(ts.size)
@@ -446,17 +452,21 @@ def fair_crowd_trajectories(
         if tr.wall_clearances_m.size > 0:
             raw_min_wall = min(raw_min_wall, float(np.min(tr.wall_clearances_m)))
 
-        cand_xy, pinned = _build_candidate_xy_and_pinned(
-            raw_pos,
-            tr.speeds_mps,
-            ts,
-            tr.surface_ids,
-            tr.active_portal_ids,
-            acts_by_avatar[aid],
-            dt_s=dt_s,
-            capabilities=capabilities,
-            config=config,
-        )
+        if aid in frozen:
+            cand_xy = raw_pos[:, :2].copy()
+            pinned = np.ones(n_frames, dtype=np.bool_)
+        else:
+            cand_xy, pinned = _build_candidate_xy_and_pinned(
+                raw_pos,
+                tr.speeds_mps,
+                ts,
+                tr.surface_ids,
+                tr.active_portal_ids,
+                acts_by_avatar[aid],
+                dt_s=dt_s,
+                capabilities=capabilities,
+                config=config,
+            )
         cand_xy_map[aid] = cand_xy
 
         # Only enable alpha = 1.0 where candidate actually moves away from raw.
@@ -660,19 +670,24 @@ def fair_crowd_trajectories(
         tr = trace.avatars[aid]
         pos = cur_pos_map[aid]
         wclr = cur_wclr_map[aid]
-        vel = _compute_velocities(pos, ts)
-        spd = np.hypot(vel[:, 0], vel[:, 1])
-        hdg = _fair_headings(
-            pos,
-            vel,
-            spd,
-            tr.headings_rad,
-            ts,
-            acts_by_avatar[aid],
-            dt_s=dt_s,
-            capabilities=capabilities,
-            config=config,
-        )
+        if aid in frozen:
+            vel = tr.velocities_xyz.copy()
+            spd = tr.speeds_mps.copy()
+            hdg = tr.headings_rad.copy()
+        else:
+            vel = _compute_velocities(pos, ts)
+            spd = np.hypot(vel[:, 0], vel[:, 1])
+            hdg = _fair_headings(
+                pos,
+                vel,
+                spd,
+                tr.headings_rad,
+                ts,
+                acts_by_avatar[aid],
+                dt_s=dt_s,
+                capabilities=capabilities,
+                config=config,
+            )
         disp = float(np.max(np.linalg.norm(pos - tr.positions_xyz, axis=1)))
         max_root_disp = max(max_root_disp, disp)
 

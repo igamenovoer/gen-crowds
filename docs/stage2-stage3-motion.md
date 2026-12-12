@@ -97,6 +97,14 @@ Stage 3 cleanly separates crowd orchestration from any underlying neural motion 
 - **Isolated single-window retakes (`synthesize_window_retake`):** Regenerates only the targeted `(avatar_id, window_index)` (plus dependent trailing windows of that avatar under `"seed_keyframe"`), leaving all other `N - 1` avatars byte-for-byte untouched and supporting optional `tightness_override="strict"` for Stage 5 recovery loops.
 - **Zero-GPU preview backend (`KinematicPreviewGenerator`):** Ships a CPU-only NumPy `MotionGenerator` producing a 15-joint articulated Z-up humanoid with speed-coupled gait stride, counter-swinging arms, grounded stance feet, gaze-aligned head yaw, calm dwell postures, and optional `synthetic_drift_m` for CI and visualization.
 
+## Preserve recorded trajectories during compilation
+
+`compile_crowd_episode(scene, trace, frozen_actor_ids={"recorded-actor"})` preserves the named actors' input positions, velocities, headings, speeds, surface IDs and portal IDs. The same optional argument is available on `fair_crowd_trajectories`. Unknown actor IDs are rejected. Omitting the argument preserves ordinary compilation behavior.
+
+Frozen actors remain present in joint clearance checks while other actors are faired. Their nearest-neighbor distances, constraints and windows are recomputed for the resulting crowd, so those derived values can change even when recorded motion stays exact. Pass `frozen_acts={"recorded-actor": source_acts}` to retain source act identities and timing; nonempty supplied acts must cover the selected clock contiguously. An empty tuple uses the ordinary behavior-span fallback. Compilation does not infer an earlier actor's decisions from its geometric path.
+
+The input clock passes through compilation unchanged. Saved source episodes use the episode format's canonical numeric representation; replay consumes those saved values. This contract preserves planning trajectories and does not guarantee that a subsequent motion generator reproduces every root or skeleton sample exactly.
+
 ## Implementing an External Motion Service Adapter
 
 Host applications integrate remote or local neural motion services outside `gen-crowds` by implementing the `MotionGenerator` protocol:

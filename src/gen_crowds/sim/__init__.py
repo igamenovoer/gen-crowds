@@ -16,6 +16,7 @@ from .portal_arbitration import (
     PortalArbiter,
 )
 from .simulation import AvatarFrame, Simulation, StepSnapshot
+from .replay import RecordedTrajectory
 from .trace import (
     AvatarTrace,
     BehaviorSpan,
@@ -82,6 +83,7 @@ __all__ = [
     "PortalObs",
     "RoamPlaces",
     "SimConfig",
+    "RecordedTrajectory",
     "Simulation",
     "SimulationTrace",
     "Stage1Audit",

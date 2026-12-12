@@ -21,7 +21,8 @@ public:
         double vertical_tolerance_m = 1.75
     );
 
-    void step(const std::vector<SteeringCommand>& commands, double dt_s);
+    void step(const std::vector<SteeringCommand>& commands, double dt_s,
+              const std::vector<AgentState>& prescribed_states = {});
 
     const std::vector<AgentState>& states() const noexcept { return states_; }
     const std::vector<AgentParams>& params() const noexcept { return params_; }
@@ -33,6 +34,7 @@ public:
 
 private:
     void refresh_metrics();
+    void validate_prescribed_state(const AgentState& state) const;
 
     std::shared_ptr<const nav::NavMesh> nav_mesh_;
     std::vector<AgentState> states_;

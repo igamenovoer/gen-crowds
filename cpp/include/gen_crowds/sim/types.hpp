@@ -30,6 +30,7 @@ struct AgentParams {
     double max_yaw_rate_rad_s{2.2};
     double sensing_radius_m{6.0};
     std::string role{"visitor"};
+    bool is_replay{false};
 };
 
 struct AgentState {
@@ -63,6 +64,7 @@ struct NeighborInfo {
     double distance_m{0.0};
     double body_radius_m{0.28};
     double planning_radius_m{0.35};
+    bool is_replay{false};
 };
 
 }  // namespace gen_crowds::sim

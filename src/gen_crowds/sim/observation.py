@@ -19,6 +19,7 @@ class NeighborObs:
     heading_rad: float
     distance_m: float
     body_radius_m: float
+    is_replay: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,7 @@ class PeerObs:
     mode: BehaviorMode
     target_place_id: str | None = None
     gaze_target_xyz: tuple[float, float, float] | None = None
+    is_replay: bool = False
 
 
 @dataclass(frozen=True, slots=True)

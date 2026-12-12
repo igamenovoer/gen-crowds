@@ -738,6 +738,7 @@ NB_MODULE(_core, m) {
 
     nb::class_<AgentParams>(m, "AgentParams")
         .def(nb::init<>())
+        .def_rw("is_replay", &AgentParams::is_replay)
         .def_rw("body_radius_m", &AgentParams::body_radius_m)
         .def_rw("planning_radius_m", &AgentParams::planning_radius_m)
         .def_rw("height_m", &AgentParams::height_m)
@@ -794,7 +795,8 @@ NB_MODULE(_core, m) {
         .def_ro("heading_rad", &NeighborInfo::heading_rad)
         .def_ro("distance_m", &NeighborInfo::distance_m)
         .def_ro("body_radius_m", &NeighborInfo::body_radius_m)
-        .def_ro("planning_radius_m", &NeighborInfo::planning_radius_m);
+        .def_ro("planning_radius_m", &NeighborInfo::planning_radius_m)
+        .def_ro("is_replay", &NeighborInfo::is_replay);
 
     nb::class_<WorldStepper>(m, "WorldStepper")
         .def(
@@ -819,7 +821,8 @@ NB_MODULE(_core, m) {
             nb::arg("steering_kind") = SteeringKind::Stub,
             nb::arg("vertical_tolerance_m") = 1.75
         )
-        .def("step", &WorldStepper::step, nb::arg("commands"), nb::arg("dt_s"))
+        .def("step", &WorldStepper::step, nb::arg("commands"), nb::arg("dt_s"),
+             nb::arg("prescribed_states") = std::vector<AgentState>{})
         .def("states", &WorldStepper::states)
         .def("query_neighbors", &WorldStepper::query_neighbors, nb::arg("agent_index"), nb::arg("sensing_radius_m"));
 }

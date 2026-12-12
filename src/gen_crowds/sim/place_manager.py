@@ -185,9 +185,28 @@ class PlaceSlotAllocator:
         mind_decisions: Sequence[MindDecision],
         *,
         companion_ids: set[str] | frozenset[str] = frozenset(),
+        fixed_actor_ids: set[str] | frozenset[str] = frozenset(),
     ) -> None:
         """Release departed occupants, promote queued avatars, and assign new claims deterministically."""
         idx_by_id = {aid: i for i, aid in enumerate(avatar_ids)}
+        # Recorded occupants claim physical capacity without joining the queue.
+        for rt in self._places.values():
+            rt.slot_holders = {slot: aid for slot, aid in rt.slot_holders.items() if aid not in fixed_actor_ids}
+            rt.queue = [aid for aid in rt.queue if aid not in fixed_actor_ids]
+            occupants = []
+            for aid in sorted(fixed_actor_ids):
+                state = states[idx_by_id[aid]]
+                if state.surface_id == rt.place.surface_id and math.dist(state.position[:2], rt.place.position_xyz[:2]) <= rt.place.radius_m:
+                    occupants.append((aid, state))
+            claimed = set()
+            for aid, state in occupants[:rt.place.capacity]:
+                slot = min((i for i in range(rt.place.capacity) if i not in claimed),
+                           key=lambda i: (math.dist(state.position, rt.slot_positions[i]), i))
+                claimed.add(slot)
+                displaced = rt.slot_holders.get(slot)
+                if displaced is not None and displaced not in rt.queue:
+                    rt.queue.insert(0, displaced)
+                rt.slot_holders[slot] = aid
 
         # 1. Release any holder or queued avatar whose active intent no longer targets that place
         #    (including when GoalQueueMind finishes and transitions to queue_complete with target_place_id=None).
@@ -198,7 +217,7 @@ class PlaceSlotAllocator:
                 if (
                     i is None
                     or aid in companion_ids
-                    or mind_decisions[i].target_place_id != pid
+                    or (aid not in fixed_actor_ids and mind_decisions[i].target_place_id != pid)
                 ):
                     del rt.slot_holders[slot_idx]
             rt.queue = [
@@ -220,7 +239,7 @@ class PlaceSlotAllocator:
         # 3. Admit new claimants targeting each place within claim radius (sorted deterministically).
         new_claimants: dict[str, list[tuple[float, str]]] = {}
         for i, aid in enumerate(avatar_ids):
-            if aid in companion_ids:
+            if aid in companion_ids or aid in fixed_actor_ids:
                 continue
             dec = mind_decisions[i]
             pid = dec.target_place_id

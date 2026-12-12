@@ -620,7 +620,9 @@ DesiredVelocity OrcaSteeringKernel::compute(
 
         // Reciprocal 0.5 share for moving pairs; 1.0 share when steering around stationary avatars.
         double share = 0.5;
-        if (!command.active_move && dist >= r_body) {
+        if (nb.is_replay) {
+            share = 1.0;
+        } else if (!command.active_move && dist >= r_body) {
             share = 0.15;
         } else if (command.active_move && math::norm(v_j) < 0.05) {
             share = 1.0;

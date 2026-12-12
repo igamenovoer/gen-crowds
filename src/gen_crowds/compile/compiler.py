@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 from gen_crowds.motion.capabilities import MotionBackendCapabilities
+from gen_crowds.motion.contracts import MotionAct
 from gen_crowds.scene import NavScene
 from gen_crowds.sim.trace import SimulationTrace
 from gen_crowds.sim.types import AvatarProfile
@@ -28,6 +29,8 @@ def compile_crowd_episode(
     capabilities: MotionBackendCapabilities | None = None,
     config: CompilerConfig | None = None,
     avatar_profiles: Mapping[str, AvatarProfile] | None = None,
+    frozen_actor_ids: Collection[str] = (),
+    frozen_acts: Mapping[str, tuple[MotionAct, ...]] | None = None,
 ) -> CrowdEpisode:
     """Compile a Stage 1 SimulationTrace into a clearance-verified, capability-aware CrowdEpisode."""
     if not isinstance(scene, NavScene):
@@ -40,6 +43,19 @@ def compile_crowd_episode(
 
     ordered_ids = sorted(trace.avatars.keys())
     ts = trace.timestamps_s
+    if isinstance(frozen_actor_ids, (str, bytes)):
+        raise ValueError("frozen_actor_ids must be a collection of actor IDs")
+    frozen = frozenset(frozen_actor_ids)
+    preserved = dict(frozen_acts or {})
+    if set(preserved) - frozen:
+        raise ValueError("frozen_acts may only reference frozen actor IDs")
+    for aid, acts in preserved.items():
+        if any(not isinstance(act, MotionAct) for act in acts):
+            raise ValueError(f"{aid}: frozen_acts must contain MotionAct values")
+        if acts and (abs(acts[0].t_start_s - ts[0]) > 1e-8
+                     or abs(acts[-1].t_end_s - ts[-1]) > 1e-8
+                     or any(abs(a.t_end_s - b.t_start_s) > 1e-8 for a, b in zip(acts, acts[1:]))):
+            raise ValueError(f"{aid}: frozen acts must cover the shared clock contiguously")
 
     body_radii: dict[str, float] = {}
     planning_radii: dict[str, float] = {}
@@ -65,7 +81,7 @@ def compile_crowd_episode(
     for aid in ordered_ids:
         av = trace.avatars[aid]
         raw_span_count += len(av.behavior_spans)
-        acts_by_avatar[aid] = coalesce_behavior_spans(
+        acts_by_avatar[aid] = preserved.get(aid) or coalesce_behavior_spans(
             avatar_id=aid,
             spans=av.behavior_spans,
             timestamps_s=ts,
@@ -85,6 +101,7 @@ def compile_crowd_episode(
         config=cfg,
         body_radii_m=body_radii,
         planning_radii_m=planning_radii,
+        frozen_actor_ids=frozen,
     )
 
     # Pass 3 & 4: Refresh act speed stats, build risk-adaptive constraints, and segment windows.
