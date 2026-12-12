@@ -5,6 +5,7 @@ from .mind import (
     GoalQueueMind,
     Mind,
     MindState,
+    ScheduledMind,
     PaceAwareMind,
     UtilityRoamMind,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "Mind",
     "MindDecision",
     "MindState",
+    "ScheduledMind",
     "NeighborObs",
     "Observation",
     "PaceAwareMind",

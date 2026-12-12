@@ -419,7 +419,21 @@ class Simulation:
         states = self._stepper.states()
         tactical_tick = force_all or (self._step_index % self._mind_interval_ticks == 0)
         any_pending = any(bool(ev) for ev in self._pending_events)
-        if not tactical_tick and not any_pending:
+        scheduled_due: set[int] = set()
+        for i, mind in enumerate(self._minds):
+            next_time = getattr(mind, "next_decision_time_s", None)
+            if next_time is None:
+                continue
+            due_s = next_time(self._mind_states[i])
+            if due_s is None:
+                continue
+            if isinstance(due_s, bool) or not isinstance(due_s, (int, float)):
+                raise ValueError("next_decision_time_s must return a finite nonnegative time or None")
+            if not math.isfinite(due_s) or due_s < 0:
+                raise ValueError("next_decision_time_s must return a finite nonnegative time or None")
+            if self._time_s >= due_s:
+                scheduled_due.add(i)
+        if not tactical_tick and not any_pending and not scheduled_due:
             return
 
         place_counts = self._compute_place_occupancy(states)
@@ -448,7 +462,7 @@ class Simulation:
                 peers_map=peers_map,
             )
             observations[spec.avatar_id] = obs
-            if tactical_tick or events:
+            if tactical_tick or events or i in scheduled_due:
                 dec = self._minds[i].decide(obs, self._mind_states[i])
                 self._mind_decisions[i] = dec
             proposed[spec.avatar_id] = self._mind_decisions[i]
@@ -742,8 +756,8 @@ class Simulation:
         for i, st in enumerate(states_after):
             dec = self._active_decisions[i]
             if dec.mode == "move" and dec.target_xyz is not None:
-                tol = self._config.goal_tolerance_m
-                if dec.target_place_id and dec.target_place_id in self._scene.places:
+                tol = dec.arrival_radius_m if dec.arrival_radius_m is not None else self._config.goal_tolerance_m
+                if dec.arrival_radius_m is None and dec.target_place_id and dec.target_place_id in self._scene.places:
                     pl = self._scene.places[dec.target_place_id]
                     if pl.capacity > 1 and math.hypot(
                         dec.target_xyz[0] - pl.position_xyz[0],

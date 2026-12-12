@@ -56,6 +56,18 @@ class Mind(Protocol):
     def decide(self, obs: Observation, state: MindState) -> MindDecision: ...
 
 
+@runtime_checkable
+class ScheduledMind(Mind, Protocol):
+    """Optional clock wake-up contract; a due time does not itself choose an action.
+
+    Return a finite nonnegative absolute scene time, or ``None`` when no
+    additional wake-up is requested. The first simulation sample at or after
+    that time calls ``decide``, even between ordinary mind updates.
+    """
+
+    def next_decision_time_s(self, state: MindState) -> float | None: ...
+
+
 def _distance_xy(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
     return math.hypot(b[0] - a[0], b[1] - a[1])
 

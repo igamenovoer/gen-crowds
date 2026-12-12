@@ -301,6 +301,7 @@ class MindDecision:
     portal_id: str | None = None
     bottleneck_id: str | None = None
     priority: float = 0.0
+    arrival_radius_m: float | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in _VALID_MODES:
@@ -308,6 +309,8 @@ class MindDecision:
         if self.gait not in _VALID_GAITS:
             raise ValueError(f"Unsupported gait: {self.gait!r}")
         _check_nonnegative(self.preferred_speed_mps, "preferred_speed_mps")
+        if self.arrival_radius_m is not None:
+            _check_real_positive(self.arrival_radius_m, "arrival_radius_m")
         if self.target_xyz is not None:
             _check_vec3(self.target_xyz, "target_xyz")
         if self.gaze_target_xyz is not None:
