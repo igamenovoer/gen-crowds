@@ -94,30 +94,6 @@ def _targets(
             yield second, violation.kind, pair
 
 
-def _advance_rejected_attempts(
-    source: AnimatedCrowd,
-    avatar_id: str,
-    indices: range,
-    last_attempt: dict[_Window, int],
-) -> AnimatedCrowd:
-    # Stage 3 derives the next seed from the previous retake index. Rejected takes
-    # still consume that index, but must never replace the accepted motion or its provenance.
-    provenance = list(source.provenance[avatar_id])
-    changed = False
-    for index in indices:
-        previous = last_attempt.get((avatar_id, index), provenance[index].retake_index)
-        if previous != provenance[index].retake_index:
-            provenance[index] = replace(provenance[index], retake_index=previous)
-            changed = True
-    if changed:
-        return replace(
-            source,
-            provenance={**source.provenance, avatar_id: provenance},
-            fingerprint="",
-        )
-    return source
-
-
 def verify_and_recover_crowd(
     scene: NavScene,
     episode: CrowdEpisode,
@@ -182,16 +158,14 @@ def verify_and_recover_crowd(
             attempted.update((avatar_id, i) for i in indices)
             if pair is not None:
                 new_pairs.add(pair)
-            retake_source = _advance_rejected_attempts(
-                source, avatar_id, indices, last_attempt
-            )
             candidate_source = synthesize_window_retake(
-                retake_source,
+                source,
                 episode,
                 generator,
                 avatar_id=avatar_id,
                 window_index=index,
                 tightness_override="strict",
+                _last_attempt=last_attempt,
             )
             remaining -= len(indices)
             for i in indices:

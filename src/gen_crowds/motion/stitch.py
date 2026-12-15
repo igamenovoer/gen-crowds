@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 import math
 from typing import Any
 
@@ -11,7 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .capabilities import ContinuationMode
-from .contracts import RotationFormat, SkeletonTrack
+from .contracts import RotationFormat, SkeletonTrack, _freeze_json_safe
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +22,88 @@ class StitchResult:
     seam_root_gaps_m: tuple[float | None, ...]
     seam_max_joint_gaps_m: tuple[float | None, ...]
     seam_warnings: tuple[tuple[str, ...], ...]
+    decisions: tuple[Mapping[str, Any], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StitchDecision:
+    """Overlap-local blend [begin, end) and first incoming sample for discrete channels."""
+
+    begin: int
+    end: int
+    handoff: int
+    evidence: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class StitchJoin:
+    """One immutable accumulated suffix and incoming prefix on a shared sample grid."""
+
+    window: int
+    start: int
+    count: int
+    accumulated: SkeletonTrack
+    incoming: SkeletonTrack
+    windows: tuple[SkeletonTrack, ...]
+    decisions: tuple[Mapping[str, Any], ...]
+    continuation_mode: ContinuationMode
+
+    def weights(self, begin: int, end: int) -> NDArray[np.float64]:
+        """Return one incoming weight per shared sample, including unblended margins."""
+        if self.continuation_mode != "overlap_blend":
+            if begin != self.count or end != self.count:
+                raise ValueError("A non-blended join must retain its predecessor")
+        elif self.count and begin == end:
+            raise ValueError("A shared overlap must have a nonempty blend interval")
+        return cosine_weights(self.count, begin, end)
+
+    def preview(self, begin: int, end: int) -> SkeletonTrack:
+        """Preview the entire shared region with the same interpolation used at assembly."""
+        if not self.count:
+            raise ValueError("No shared samples to preview")
+        a, b = self.accumulated, self.incoming
+        sa, sb = slice(self.start, self.start + self.count), slice(self.count)
+        weights = self.weights(begin, end)
+        joints, roots, headings, rotations, fmt, _ = _blend_overlap(
+            a.joint_world_positions_xyz[sa], b.joint_world_positions_xyz[sb],
+            a.root_positions_xyz[sa], b.root_positions_xyz[sb],
+            a.root_headings_rad[sa], b.root_headings_rad[sb],
+            a.local_joint_rotations[sa] if a.local_joint_rotations is not None else None,
+            a.rotation_format,
+            b.local_joint_rotations[sb] if b.local_joint_rotations is not None else None,
+            b.rotation_format, weights,
+        )
+        return replace(
+            a, timestamps_s=a.timestamps_s[sa], joint_world_positions_xyz=joints,
+            root_positions_xyz=roots, root_headings_rad=headings,
+            local_joint_rotations=rotations, rotation_format=fmt,
+            artifact_refs={}, backend_metadata={},
+        )
+
+
+StitchSelector = Callable[[StitchJoin], StitchDecision]
+
+
+def _indices(*values: int) -> bool:
+    return all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+
+
+def cosine_weights(count: int, begin: int, end: int) -> NDArray[np.float64]:
+    """Reconstruct the incoming overlap weights for an emitted stitch decision.
+
+    A retained predecessor is represented by begin == end == count.
+    """
+    if not _indices(count, begin, end) or not 0 <= begin <= end <= count:
+        raise ValueError("Blend interval must lie inside the shared samples")
+    weights = np.zeros(count, dtype=np.float64)
+    if begin == end:
+        if end != count:
+            raise ValueError("An empty blend must retain the entire predecessor")
+        return weights
+    idx = np.arange(end - begin, dtype=np.float64)
+    weights[begin:end] = 0.5 * (1.0 - np.cos(math.pi * (idx + 0.5) / float(end - begin)))
+    weights[end:] = 1.0
+    return weights
 
 
 def _wrap_angle(rad: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -119,17 +201,50 @@ def _blend_local_rotations(
     return np.where(switch, rot_b, rot_a), "rotmat", ["rotmat_boundary_switch_at_seam"]
 
 
+def _blend_overlap(
+    joints_a: np.ndarray,
+    joints_b: np.ndarray,
+    roots_a: np.ndarray,
+    roots_b: np.ndarray,
+    heading_a: np.ndarray,
+    heading_b: np.ndarray,
+    rot_a: np.ndarray | None,
+    fmt_a: RotationFormat | None,
+    rot_b: np.ndarray | None,
+    fmt_b: RotationFormat | None,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, RotationFormat | None, list[str]]:
+    joints = (1.0 - weights[:, None, None]) * joints_a + weights[:, None, None] * joints_b
+    roots = (1.0 - weights[:, None]) * roots_a + weights[:, None] * roots_b
+    headings = _wrap_angle(heading_a + weights * _wrap_angle(heading_b - heading_a))
+    rotations, fmt, warnings = _blend_local_rotations(rot_a, fmt_a, rot_b, fmt_b, weights)
+    # Outside a narrowed interval retain the exact source representation, even for
+    # angles differing by a full turn or equivalent quaternions of opposite sign.
+    for mask, source_heading, source_rot in (
+        (weights == 0, heading_a, rot_a), (weights == 1, heading_b, rot_b)
+    ):
+        headings[mask] = source_heading[mask]
+        if rotations is not None and source_rot is not None:
+            rotations[mask] = source_rot[mask]
+    return joints, roots, headings, rotations, fmt, warnings
+
+
 def stitch_window_tracks(
     window_tracks: Sequence[SkeletonTrack],
     *,
     continuation_mode: ContinuationMode = "overlap_blend",
+    stitch_selector: StitchSelector | None = None,
 ) -> StitchResult:
     """Stitch ordered per-window SkeletonTracks into a continuous episode-length SkeletonTrack."""
     if not window_tracks:
         raise ValueError("stitch_window_tracks requires at least one SkeletonTrack")
 
+    if stitch_selector is not None and not callable(stitch_selector):
+        raise TypeError("stitch_selector must be callable")
     first = window_tracks[0]
     if len(window_tracks) == 1:
+        if stitch_selector is not None:
+            first = replace(first, backend_metadata={**first.backend_metadata, "stitch_decisions": ()})
         return StitchResult(
             track=first,
             seam_root_gaps_m=(None,),
@@ -160,6 +275,7 @@ def stitch_window_tracks(
     acc_refs: dict[str, str] = dict(first.artifact_refs)
     acc_meta: dict[str, Any] = dict(first.backend_metadata)
 
+    decisions: list[Mapping[str, Any]] = []
     root_gaps: list[float | None] = [None]
     joint_gaps: list[float | None] = [None]
     warnings_per_window: list[tuple[str, ...]] = [()]
@@ -179,6 +295,38 @@ def stitch_window_tracks(
         else:
             a_start = acc_ts.shape[0]
             k = 0
+
+        if stitch_selector is not None:
+            # A guided join must map the entire existing suffix exactly onto the
+            # incoming prefix. The half-sample legacy tolerance is not a time warp.
+            if (
+                a_start + k != len(acc_ts)
+                or k >= cur.num_frames
+                or not np.allclose(acc_ts[a_start:], cur.timestamps_s[:k], atol=1e-7, rtol=0)
+            ):
+                raise ValueError(f"Window {win_idx} does not share the accumulated sample grid")
+            accumulated = first if win_idx == 1 else replace(
+                first, timestamps_s=acc_ts, joint_world_positions_xyz=acc_joints,
+                root_positions_xyz=acc_roots, root_headings_rad=acc_hdg,
+                local_joint_rotations=acc_rot, rotation_format=acc_rot_fmt, artifact_refs=acc_refs,
+            )
+            join = StitchJoin(
+                win_idx, a_start, k, accumulated, cur, tuple(window_tracks[:win_idx + 1]),
+                tuple(decisions), continuation_mode,
+            )
+            choice = stitch_selector(join)
+            if not isinstance(choice, StitchDecision):
+                raise TypeError("stitch_selector must return a StitchDecision")
+            weights = join.weights(choice.begin, choice.end)
+            if not _indices(choice.handoff) or not choice.begin <= choice.handoff <= choice.end:
+                raise ValueError("Discrete handoff lies outside the selected interval")
+            if not isinstance(choice.evidence, Mapping):
+                raise TypeError("Stitch decision evidence must be a mapping")
+            decisions.append(_freeze_json_safe({
+                "window": win_idx, "start": a_start, "count": k,
+                "begin": choice.begin, "end": choice.end, "handoff": choice.handoff,
+                "weights": weights.tolist(), "evidence": choice.evidence,
+            }, "stitch decision"))
 
         if k == 0:
             # Non-overlapping concatenation (measure gap across consecutive boundary frames).
@@ -217,24 +365,14 @@ def stitch_window_tracks(
             joint_gaps.append(jgap)
 
             if continuation_mode == "overlap_blend":
-                # Smooth C1 cosine blend weights w(i) = 0.5 * (1 - cos(pi * (i + 0.5) / K)).
-                idx_arr = np.arange(k, dtype=np.float64)
-                weights = 0.5 * (1.0 - np.cos(math.pi * (idx_arr + 0.5) / float(k)))
-
-                blend_joints = (
-                    (1.0 - weights[:, None, None]) * ov_a_joints
-                    + weights[:, None, None] * ov_b_joints
-                )
-                blend_roots = (1.0 - weights[:, None]) * ov_a_roots + weights[:, None] * ov_b_roots
-                delta_hdg = _wrap_angle(ov_b_hdg - ov_a_hdg)
-                blend_hdg = _wrap_angle(ov_a_hdg + weights * delta_hdg)
-
-                ov_a_rot = acc_rot[a_start : a_start + k] if acc_rot is not None else None
-                ov_b_rot = (
-                    cur.local_joint_rotations[:k] if cur.local_joint_rotations is not None else None
-                )
-                blend_rot, new_fmt, rot_warns = _blend_local_rotations(
-                    ov_a_rot, acc_rot_fmt, ov_b_rot, cur.rotation_format, weights
+                if stitch_selector is None:
+                    weights = cosine_weights(k, 0, k)
+                blend_joints, blend_roots, blend_hdg, blend_rot, new_fmt, rot_warns = _blend_overlap(
+                    ov_a_joints, ov_b_joints, ov_a_roots, ov_b_roots, ov_a_hdg, ov_b_hdg,
+                    acc_rot[a_start : a_start + k] if acc_rot is not None else None,
+                    acc_rot_fmt,
+                    cur.local_joint_rotations[:k] if cur.local_joint_rotations is not None else None,
+                    cur.rotation_format, weights,
                 )
                 win_warns.extend(rot_warns)
 
@@ -277,6 +415,8 @@ def stitch_window_tracks(
         warnings_per_window.append(tuple(win_warns))
 
     acc_meta["stitched_windows"] = len(window_tracks)
+    if stitch_selector is not None:
+        acc_meta["stitch_decisions"] = tuple(decisions)
     stitched = SkeletonTrack(
         avatar_id=first.avatar_id,
         fps=first.fps,
@@ -298,4 +438,5 @@ def stitch_window_tracks(
         seam_root_gaps_m=tuple(root_gaps),
         seam_max_joint_gaps_m=tuple(joint_gaps),
         seam_warnings=tuple(warnings_per_window),
+        decisions=tuple(decisions),
     )

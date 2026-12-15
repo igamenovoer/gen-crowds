@@ -58,7 +58,10 @@ from .preview import (
 )
 from .protocol import BatchMotionGenerator, MotionGenerator
 from .stitch import (
+    StitchDecision,
+    StitchJoin,
     StitchResult,
+    StitchSelector,
     axis_angle_to_quat_wxyz,
     quat_wxyz_to_axis_angle,
     slerp_quat_wxyz,
@@ -90,7 +93,10 @@ __all__ = [
     "SeamKind",
     "SkeletonSemantics",
     "SkeletonTrack",
+    "StitchDecision",
+    "StitchJoin",
     "StitchResult",
+    "StitchSelector",
     "TightnessTier",
     "WindowProvenance",
     "WindowSeam",

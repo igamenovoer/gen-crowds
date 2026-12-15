@@ -77,6 +77,41 @@ for actor in gc.iter_avatar_motion(
 
 Each result contains one actor's stitched track, window provenance and the original scene, trace and episode fingerprints. The iterator accepts a base seed override using the same convention as `synthesize_crowd_motion`. With one worker, the iterator processes one actor at a time and releases consumed tracks. With multiple workers, overlap blending can parallelize windows within an actor. Pose-seeded chains can parallelize across actors and yield in completion order. Use actor IDs to assemble the result index.
 
+## Select an interval inside each shared window
+
+Pass the same optional `stitch_selector` callable to `gc.stitch_window_tracks`, `gc.synthesize_crowd_motion`, `gc.iter_avatar_motion` or `gc.synthesize_window_retake`. The last three also accept a generator exposing a callable `stitch_selector` attribute. An explicit callable takes precedence. With neither, assembly retains its full-width cosine and prior fingerprints.
+
+```python
+def choose(join: gc.StitchJoin) -> gc.StitchDecision:
+    n = join.count
+    if n == 0 or join.continuation_mode != "overlap_blend":
+        return gc.StitchDecision(n, n, n)
+    first, stop = n // 4, n - n // 4
+    preview = join.preview(first, stop)
+    return gc.StitchDecision(
+        first, stop, n // 2, evidence={"shared_samples": preview.num_frames}
+    )
+
+selected = gc.synthesize_crowd_motion(episode, generator, stitch_selector=choose)
+mapping = selected.tracks["guest-01"].backend_metadata["stitch_decisions"]
+```
+
+The callback runs once per join in window order. Different actors may run concurrently. Use only immutable inputs to keep results independent of worker completion order. Raise an exception if no choice is valid. The library propagates the failure without choosing another interval or regenerating windows.
+
+| Index | Meaning |
+| --- | --- |
+| `join.window` | Zero-based incoming window index. `join.windows` holds original tracks through this window. |
+| `join.start` | First shared frame in the accumulated track, or its length if disjoint. |
+| `join.count` | Number of shared timestamps. Incoming index `i` matches accumulated index `join.start + i` for `0 <= i < join.count`. |
+| `begin`, `end` | Half-open interval inside those shared samples. Before `begin` keep the accumulated pose. From `end` onward keep the incoming pose. |
+| `handoff` | First incoming sample for discrete data, with `begin <= handoff <= end`. Use the predecessor up to this boundary and the incoming source thereafter. The caller owns any discrete labels. |
+
+`join.accumulated` contains the result of all earlier joins. `join.incoming` is the original incoming track. For a nonempty overlap, `join.preview(begin, end)` returns a track of exactly `join.count` samples using the same pose, shortest-arc heading and rotation interpolation as final assembly. `join.weights(begin, end)` gives the incoming coefficient at each shared sample, including the margins. A one-sample blended endpoint has weight 0.5 and appears once. For seeded continuation or mode `none`, keep the predecessor through all shared samples by returning `(count, count, count)` as the three decision indices. Disjoint windows use `(0, 0, 0)` and have no preview. A single window requires no callback.
+
+`StitchResult.decisions` and the selected track's `backend_metadata["stitch_decisions"]` preserve each mapping with `window`, `start`, `count`, `begin`, `end`, `handoff`, `weights` and caller-supplied JSON `evidence`. The callback sees earlier mappings in `join.decisions`. For auxiliary continuous data, blend each incoming prefix against the already assembled suffix with the recorded weights, then append the unshared tail. To reproduce double-precision weights after JSON rounding, use `gen_crowds.motion.stitch.cosine_weights(count, begin, end)`.
+
+Selected retakes require original tracks before generation. A generator can provide `original_window_tracks(crowd, episode, avatar_id)`, returning every original for that actor in window order. This hook runs even when a cache exists so it can check provider-specific provenance. Otherwise the library requires a complete `crowd.window_tracks` cache. The library checks the episode, actor, artifacts, continuation and sample clocks. A saved crowd without originals requires the supplier. Seeded retakes use the preceding original tail and regenerate dependent successors. If Stage 5 rejects a replacement, the next attempt advances the seed and still verifies the last accepted source. Other actors retain their tracks and provenance.
+
 ## Stage 2 Motion-Act Compiler (`gen_crowds.compile`)
 
 `compile_crowd_episode(scene, trace, *, capabilities=None, config=None, avatar_profiles=None) -> CrowdEpisode` performs four deterministic offline passes using full-episode hindsight:

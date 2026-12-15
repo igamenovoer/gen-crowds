@@ -22,7 +22,7 @@ from .contracts import (
     WindowProvenance,
 )
 from .protocol import BatchMotionGenerator, MotionGenerator
-from .stitch import stitch_window_tracks
+from .stitch import StitchSelector, stitch_window_tracks
 
 if TYPE_CHECKING:
     from gen_crowds.compile.types import CompiledAvatarTrack, CrowdEpisode, MotionWindow
@@ -314,6 +314,13 @@ def _execution_settings(
     return caps, base_seed, effective_workers
 
 
+def _selector(generator: MotionGenerator, explicit: StitchSelector | None) -> StitchSelector | None:
+    selected = explicit if explicit is not None else getattr(generator, "stitch_selector", None)
+    if selected is not None and not callable(selected):
+        raise TypeError("stitch_selector must be callable")
+    return selected
+
+
 def iter_avatar_motion(
     episode: CrowdEpisode,
     generator: MotionGenerator,
@@ -321,6 +328,7 @@ def iter_avatar_motion(
     avatar_ids: Iterable[str] | None = None,
     seed: int | None = None,
     max_workers: int | None = None,
+    stitch_selector: StitchSelector | None = None,
 ) -> Iterator[AnimatedCrowd]:
     """Yield single-avatar results bound to the original episode, retaining bounded work.
 
@@ -329,6 +337,7 @@ def iter_avatar_motion(
     yield in completion order. Consumers identify each result by avatar ID.
     """
     caps, base_seed, workers = _execution_settings(episode, generator, seed, max_workers)
+    selector = _selector(generator, stitch_selector)
     ids = episode.avatar_ids if avatar_ids is None else tuple(avatar_ids)
     if len(set(ids)) != len(ids):
         raise ValueError("Selected avatar IDs must be unique")
@@ -338,14 +347,14 @@ def iter_avatar_motion(
 
     if caps.continuation_mode == "overlap_blend" or workers == 1 or len(ids) <= 1:
         for aid in ids:
-            yield _synthesize_selection(episode, generator, (aid,), caps, base_seed, workers)
+            yield _synthesize_selection(episode, generator, (aid,), caps, base_seed, workers, selector)
         return
 
     # Keep at most one active actor per worker, even if the consumer pauses.
     remaining = iter(ids)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         def submit(aid: str):
-            return pool.submit(_synthesize_selection, episode, generator, (aid,), caps, base_seed, 1)
+            return pool.submit(_synthesize_selection, episode, generator, (aid,), caps, base_seed, 1, selector)
 
         pending = {submit(next(remaining)) for _ in range(min(workers, len(ids)))}
         try:
@@ -368,10 +377,12 @@ def synthesize_crowd_motion(
     *,
     seed: int | None = None,
     max_workers: int | None = None,
+    stitch_selector: StitchSelector | None = None,
 ) -> AnimatedCrowd:
     """Synthesize articulated 3D skeletons for all avatars in a Stage 2 CrowdEpisode."""
     caps, base_seed, workers = _execution_settings(episode, generator, seed, max_workers)
-    return _synthesize_selection(episode, generator, episode.avatar_ids, caps, base_seed, workers)
+    selector = _selector(generator, stitch_selector)
+    return _synthesize_selection(episode, generator, episode.avatar_ids, caps, base_seed, workers, selector)
 
 
 def _synthesize_selection(
@@ -381,6 +392,7 @@ def _synthesize_selection(
     caps: MotionBackendCapabilities,
     base_seed: int,
     effective_workers: int,
+    stitch_selector: StitchSelector | None,
 ) -> AnimatedCrowd:
     requests_by_avatar: dict[str, list[MotionWindowRequest]] = {}
     window_tracks_by_avatar: dict[str, list[SkeletonTrack]] = {}
@@ -492,7 +504,9 @@ def _synthesize_selection(
 
     for aid in ordered_ids:
         wtracks = window_tracks_by_avatar[aid]
-        stitch_res = stitch_window_tracks(wtracks, continuation_mode=caps.continuation_mode)
+        stitch_res = stitch_window_tracks(
+            wtracks, continuation_mode=caps.continuation_mode, stitch_selector=stitch_selector,
+        )
         stitched_tracks[aid] = stitch_res.track
         cached_window_tracks[aid] = tuple(wtracks)
         provenance_by_avatar[aid] = _assemble_avatar_provenance(
@@ -519,6 +533,42 @@ def _synthesize_selection(
     )
 
 
+def _retake_originals(
+    crowd: AnimatedCrowd,
+    episode: CrowdEpisode,
+    generator: MotionGenerator,
+    avatar_id: str,
+    caps: MotionBackendCapabilities,
+) -> list[SkeletonTrack]:
+    """Preflight originals before requesting any replacement, including seeded successors."""
+    if crowd.episode_fingerprint != episode.fingerprint:
+        raise ValueError("Retake requires the original episode")
+    supplier = getattr(generator, "original_window_tracks", None)
+    tracks = list(
+        supplier(crowd, episode, avatar_id)
+        if supplier is not None else crowd.window_tracks.get(avatar_id, ())
+    )
+    provenance = crowd.provenance[avatar_id]
+    if len(tracks) != len(provenance):
+        raise ValueError("A selected stitch requires all original window tracks before retake")
+    for index, (track, row) in enumerate(zip(tracks, provenance, strict=True)):
+        request = prepare_motion_window(
+            episode, avatar_id, index, caps, seed=row.seed, retake_index=row.retake_index,
+            tightness_override=row.tightness_override,
+            initial_pose=_extract_tail_pose(tracks[index - 1])
+            if caps.continuation_mode == "seed_keyframe" and index else None,
+        )
+        _validate_generated_window(request, track)
+        if (
+            row.window_index != index or row.avatar_id != avatar_id
+            or row.num_frames != track.num_frames or row.artifact_refs != track.artifact_refs
+            or row.continuation_mode != caps.continuation_mode
+            or not np.allclose(request.timestamps_s, track.timestamps_s, atol=1e-7, rtol=0)
+        ):
+            raise ValueError(f"Original window {index} does not match the recorded provenance")
+    return tracks
+
+
 def synthesize_window_retake(
     crowd: AnimatedCrowd,
     episode: CrowdEpisode,
@@ -528,6 +578,8 @@ def synthesize_window_retake(
     window_index: int,
     retake_seed: int | None = None,
     tightness_override: TightnessTier | None = None,
+    stitch_selector: StitchSelector | None = None,
+    _last_attempt: Mapping[tuple[str, int], int] | None = None,
 ) -> AnimatedCrowd:
     """Regenerate only the targeted avatar/window (and dependent trailing windows under seed_keyframe)."""
     if not isinstance(crowd, AnimatedCrowd):
@@ -555,22 +607,29 @@ def synthesize_window_retake(
     caps = generator.capabilities()
     windows = av_ep.windows
 
-    # Recover cached per-window tracks (or slice from stitched track if reloaded from JSON).
-    if avatar_id in crowd.window_tracks and len(crowd.window_tracks[avatar_id]) == len(windows):
-        av_window_tracks = list(crowd.window_tracks[avatar_id])
-    else:
-        av_window_tracks = [
-            _slice_stitched_track_for_window(crowd.tracks[avatar_id], w, crowd.output_fps)
-            for w in windows
-        ]
-
     prev_prov_list = list(crowd.provenance[avatar_id])
     if len(prev_prov_list) != len(windows):
         raise ValueError(
             f"Provenance window count ({len(prev_prov_list)}) mismatches episode windows ({len(windows)})"
         )
 
-    # Track updated provenance metadata per window for the retaken avatar.
+    selector = _selector(generator, stitch_selector)
+    if selector is not None:
+        av_window_tracks = _retake_originals(crowd, episode, generator, avatar_id, caps)
+    elif "stitch_decisions" in crowd.tracks[avatar_id].backend_metadata:
+        raise ValueError("Retaking a selected stitch requires a stitch_selector")
+    elif avatar_id in crowd.window_tracks and len(crowd.window_tracks[avatar_id]) == len(windows):
+        av_window_tracks = list(crowd.window_tracks[avatar_id])
+    else:
+        # Historical unselected recordings allow reconstruction from a stitched track.
+        av_window_tracks = [
+            _slice_stitched_track_for_window(crowd.tracks[avatar_id], w, crowd.output_fps)
+            for w in windows
+        ]
+
+    # Rejected attempts consume seeds but never change the identity of the
+    # original supplied above. Only replacements advance to the next attempt.
+    attempts = _last_attempt or {}
     updated_meta: dict[int, tuple[int, int, TightnessTier | None]] = {
         p.window_index: (p.retake_index, p.seed, p.tightness_override) for p in prev_prov_list
     }
@@ -581,7 +640,7 @@ def synthesize_window_retake(
         for idx in range(window_index, len(windows)):
             win = windows[idx]
             old_retake, _old_seed, old_override = updated_meta[win.window_index]
-            new_retake = old_retake + 1
+            new_retake = attempts.get((avatar_id, win.window_index), old_retake) + 1
             eff_override = tightness_override if idx == window_index else old_override
             if idx == window_index and retake_seed is not None:
                 win_seed = int(retake_seed)
@@ -604,7 +663,7 @@ def synthesize_window_retake(
     else:
         win = windows[window_index]
         old_retake, _old_seed, _old_override = updated_meta[win.window_index]
-        new_retake = old_retake + 1
+        new_retake = attempts.get((avatar_id, win.window_index), old_retake) + 1
         win_seed = (
             int(retake_seed)
             if retake_seed is not None
@@ -624,7 +683,9 @@ def synthesize_window_retake(
         av_window_tracks[window_index] = wtrack
         updated_meta[win.window_index] = (new_retake, win_seed, tightness_override)
 
-    stitch_res = stitch_window_tracks(av_window_tracks, continuation_mode=caps.continuation_mode)
+    stitch_res = stitch_window_tracks(
+        av_window_tracks, continuation_mode=caps.continuation_mode, stitch_selector=selector,
+    )
 
     new_av_prov: list[WindowProvenance] = []
     for idx, (win, wtrack) in enumerate(zip(windows, av_window_tracks)):
